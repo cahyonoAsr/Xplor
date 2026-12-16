@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Never back up device-specific tokens, encrypted vaults, or saved Tailscale credentials -->
+    <exclude domain="sharedpref" path="xplor_appcheck_config.xml" />
+    <exclude domain="sharedpref" path="com.google.firebase.appcheck" />
+    <exclude domain="sharedpref" path="com.google.android.gms.appid.xml" />
+    <exclude domain="file" path="xplor_tailscale_drives_v1.json" />
+    <exclude domain="file" path="xplor_tailscale_drives_v1.json.tmp" />
+    <exclude domain="file" path="XplorWorkspace/.xplor_vault" />
+</full-backup-content>

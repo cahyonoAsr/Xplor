@@ -1,0 +1,6 @@
+{
+  "name": "Xplor",
+  "description": "Dual-pane Material Design 3 local file explorer with tree view, ZIP tools, disk map, text editor, and customizable actions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
