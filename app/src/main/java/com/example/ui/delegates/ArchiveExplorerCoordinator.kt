@@ -586,11 +586,14 @@ class ArchiveExplorerCoordinator(
     private suspend fun refreshOpenArchiveBrowserIfMatching(archiveFile: File, password: String?) {
         val currentScreen = uiState.value.screen as? XplorScreen.ArchiveBrowser ?: return
         if (currentScreen.filePath != archiveFile.absolutePath) return
-        val fresh = ArchiveEngine.inspectArchive(
-            file = archiveFile,
-            password = password ?: currentScreen.password,
-            cacheBaseDir = appContext.cacheDir
-        ).getOrNull() ?: return
+        val effectivePwd = password ?: currentScreen.password
+        val fresh = ArchiveEngine.peekCachedListing(archiveFile, effectivePwd)
+            ?: ArchiveEngine.inspectArchive(
+                file = archiveFile,
+                password = effectivePwd,
+                cacheBaseDir = appContext.cacheDir
+            ).getOrNull()
+            ?: return
         uiState.update { cur ->
             val active = cur.screen as? XplorScreen.ArchiveBrowser
             if (active != null && active.filePath == archiveFile.absolutePath) {
@@ -599,6 +602,17 @@ class ArchiveExplorerCoordinator(
                 cur
             }
         }
+    }
+
+    private fun refreshArchiveModifiedState(
+        archiveFile: File,
+        extraDirsToInvalidate: Collection<String?> = emptyList()
+    ) {
+        repo.invalidateDirCache(archiveFile.parent)
+        extraDirsToInvalidate.forEach { dir ->
+            if (!dir.isNullOrBlank()) repo.invalidateDirCache(dir)
+        }
+        refreshBothPanes(false)
     }
 
     fun deleteArchiveEntries(
@@ -616,7 +630,7 @@ class ArchiveExplorerCoordinator(
         }
         val transferId = startTransferSession(
             "Menghapus dari ZIP",
-            archiveFile.parentFile ?: repo.workspaceRoot,
+            archiveFile,
             cleanRels.first().substringAfterLast('/'),
             cleanRels.size
         ) ?: return
@@ -632,7 +646,6 @@ class ArchiveExplorerCoordinator(
                     )
                     res.onSuccess { removedCount ->
                         finishTransferSession(transferId)
-                        // Clean up deleted virtual paths from both panes
                         fun isRemovedVirtualPath(p: String): Boolean {
                             val parsed = repo.parseArchiveVirtualPath(p) ?: return false
                             if (parsed.first != archivePath) return false
@@ -651,7 +664,7 @@ class ArchiveExplorerCoordinator(
                         refreshOpenArchiveBrowserIfMatching(archiveFile, pwd)
                         onVibrate()
                         onShowMessage("$removedCount item dihapus dari ${archiveFile.name}")
-                        refreshBothPanes(true)
+                        refreshArchiveModifiedState(archiveFile)
                     }.onFailure { err ->
                         dismissTransfer()
                         onShowMessage(err.message ?: "Gagal menghapus isi ZIP")
@@ -659,7 +672,7 @@ class ArchiveExplorerCoordinator(
                 } catch (_: CancellationException) {
                     dismissTransfer()
                     onShowMessage("Penghapusan isi ZIP dibatalkan")
-                    refreshBothPanes(true)
+                    refreshArchiveModifiedState(archiveFile)
                 }
             }
         )
@@ -677,6 +690,7 @@ class ArchiveExplorerCoordinator(
         val pwd = password ?: repo.getArchivePassword(archivePath)
         val validSources = sources.filter { it.exists() }
         if (validSources.isEmpty()) {
+            uiState.update { it.copy(dialog = null) }
             onShowMessage("Pilih file atau folder yang akan ditambahkan ke ZIP")
             return
         }
@@ -702,9 +716,10 @@ class ArchiveExplorerCoordinator(
                         uiState.update { it.copy(clipboard = null) }
                     }
                     res.onSuccess { addedCount ->
-                        if (deleteSourceAfter) {
+                        val deletedParents = if (deleteSourceAfter) {
                             repo.deleteItems(validSources, useTrash = false)
-                        }
+                            validSources.mapNotNull { it.parent }.distinct()
+                        } else emptyList()
                         finishTransferSession(transferId)
                         clearSelection(PaneSide.LEFT)
                         clearSelection(PaneSide.RIGHT)
@@ -712,7 +727,7 @@ class ArchiveExplorerCoordinator(
                         onVibrate()
                         val verb = if (deleteSourceAfter) "dipindahkan ke" else "ditambahkan ke"
                         onShowMessage("$addedCount item $verb ${archiveFile.name}")
-                        refreshBothPanes(true)
+                        refreshArchiveModifiedState(archiveFile, deletedParents)
                     }.onFailure { err ->
                         dismissTransfer()
                         onShowMessage(err.message ?: "Gagal menambahkan file ke ZIP")
@@ -720,7 +735,7 @@ class ArchiveExplorerCoordinator(
                 } catch (_: CancellationException) {
                     dismissTransfer()
                     onShowMessage("Penambahan ke ZIP dibatalkan")
-                    refreshBothPanes(true)
+                    refreshArchiveModifiedState(archiveFile)
                 }
             }
         )
@@ -752,7 +767,30 @@ class ArchiveExplorerCoordinator(
                         uris.forEachIndexed { idx, uri ->
                             val displayName = resolveUriFileName(uri) ?: "file_${idx + 1}"
                             val safeName = displayName.replace(Regex("[/\\\\:*?\"<>|\\u0000]"), "_").ifBlank { "file_${idx + 1}" }
-                            val dest = File(stagingDir, safeName)
+                            publishTransferUpdate(
+                                transferId,
+                                TransferProgressUpdate(
+                                    currentFileName = "Menyiapkan $safeName...",
+                                    completedFiles = idx,
+                                    totalFiles = uris.size,
+                                    bytesTransferred = 0L,
+                                    totalBytes = 0L,
+                                    speedBytesPerSec = 0L,
+                                    elapsedMs = 0L,
+                                    etaMs = -1L
+                                )
+                            )
+                            var dest = File(stagingDir, safeName)
+                            if (dest.exists()) {
+                                val base = safeName.substringBeforeLast('.', safeName)
+                                val ext = safeName.substringAfterLast('.', "")
+                                var n = 1
+                                while (dest.exists()) {
+                                    val candidate = if (ext.isNotEmpty() && base != safeName) "$base ($n).$ext" else "$safeName ($n)"
+                                    dest = File(stagingDir, candidate)
+                                    n++
+                                }
+                            }
                             appContext.contentResolver.openInputStream(uri)?.use { input ->
                                 FileOutputStream(dest).use { output ->
                                     input.copyTo(output, bufferSize = 64 * 1024)
@@ -779,7 +817,7 @@ class ArchiveExplorerCoordinator(
                         refreshOpenArchiveBrowserIfMatching(archiveFile, pwd)
                         onVibrate()
                         onShowMessage("$addedCount file ditambahkan ke ${archiveFile.name}")
-                        refreshBothPanes(true)
+                        refreshArchiveModifiedState(archiveFile)
                     }.onFailure { err ->
                         dismissTransfer()
                         onShowMessage(err.message ?: "Gagal menambahkan file ke ZIP")
@@ -787,6 +825,7 @@ class ArchiveExplorerCoordinator(
                 } catch (_: CancellationException) {
                     dismissTransfer()
                     onShowMessage("Penambahan ke ZIP dibatalkan")
+                    refreshArchiveModifiedState(archiveFile)
                 } finally {
                     withContext(Dispatchers.IO) {
                         runCatching { stagingDir.deleteRecursively() }
@@ -814,10 +853,23 @@ class ArchiveExplorerCoordinator(
             )
             uiState.update { it.copy(isBusy = false, busyMessage = null) }
             res.onSuccess { createdRel ->
+                val cleanParent = parentSubDir.trim('/')
+                val activeSide = uiState.value.activePane
+                updatePane(activeSide) { cur ->
+                    val extraExpanded = buildSet {
+                        if (archivePath in cur.expandedPaths || cur.focusedPath == archivePath || cur.focusedPath.startsWith("archive://$archivePath::")) {
+                            add(archivePath)
+                            if (cleanParent.isNotEmpty()) {
+                                add("archive://$archivePath::$cleanParent")
+                            }
+                        }
+                    }
+                    cur.copy(expandedPaths = cur.expandedPaths + extraExpanded)
+                }
                 refreshOpenArchiveBrowserIfMatching(archiveFile, pwd)
                 onVibrate()
                 onShowMessage("Folder '$folderName' dibuat di ${archiveFile.name}")
-                refreshBothPanes(true)
+                refreshArchiveModifiedState(archiveFile)
             }.onFailure { err ->
                 onShowMessage(err.message ?: "Gagal membuat folder di ZIP")
             }

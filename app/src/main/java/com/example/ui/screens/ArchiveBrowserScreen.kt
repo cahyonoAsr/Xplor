@@ -142,7 +142,7 @@ fun ArchiveBrowserScreen(
     var sortModeIdx by remember(filePath) { mutableIntStateOf(0) }
 
     val isWritableZip = remember(filePath, listing.formatLabel) {
-        ArchiveEngine.isWritableZipArchive(File(filePath))
+        ArchiveEngine.isWritableZipExtension(filePath) && listing.formatLabel.contains("ZIP", ignoreCase = true)
     }
 
     var showInfoDialog by remember { mutableStateOf(false) }

@@ -1578,8 +1578,7 @@ class XplorViewModel(application: Application) : AndroidViewModel(application) {
         val parsed = repo.parseArchiveVirtualPath(focused)
         if (parsed != null) {
             val (arcPath, relPath) = parsed
-            val arcFile = File(arcPath)
-            if (!ArchiveEngine.isWritableZipArchive(arcFile)) return null
+            if (!ArchiveEngine.isWritableZipExtension(arcPath)) return null
             val focusedNode = paneState.nodes.firstOrNull { it.path == focused || it.id == focused }
             val subDir = if (focusedNode?.isDirectory == true) {
                 relPath.trim('/')
@@ -1589,7 +1588,7 @@ class XplorViewModel(application: Application) : AndroidViewModel(application) {
             return arcPath to subDir
         }
         val focusedNode = paneState.nodes.firstOrNull { it.path == focused && it.isArchiveRoot && it.isExpanded }
-        if (focusedNode != null && ArchiveEngine.isWritableZipArchive(File(focusedNode.path))) {
+        if (focusedNode != null && ArchiveEngine.isWritableZipExtension(focusedNode.path)) {
             return focusedNode.path to ""
         }
         return null

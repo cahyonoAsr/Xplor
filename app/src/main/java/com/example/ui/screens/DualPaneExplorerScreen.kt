@@ -444,10 +444,20 @@ fun DualPaneExplorerScreen(
                         clipboard = state.clipboard,
                         strings = strings,
                         onCopyToClip = {
-                            viewModel.copyToClipboard(viewModel.resolveActionTargets(), isCut = false)
+                            val hasArchiveSelection = state.currentPaneState.selectedPaths.any { it.startsWith("archive://") }
+                            if (hasArchiveSelection) {
+                                viewModel.onToolbarAction(com.example.data.ToolbarActionId.COPY)
+                            } else {
+                                viewModel.copyToClipboard(viewModel.resolveActionTargets(), isCut = false)
+                            }
                         },
                         onCutToClip = {
-                            viewModel.copyToClipboard(viewModel.resolveActionTargets(), isCut = true)
+                            val hasArchiveSelection = state.currentPaneState.selectedPaths.any { it.startsWith("archive://") }
+                            if (hasArchiveSelection) {
+                                viewModel.showToastMessage("Gunakan tombol Salin untuk mengekstrak isi ZIP, atau Hapus untuk menghapus dari ZIP")
+                            } else {
+                                viewModel.copyToClipboard(viewModel.resolveActionTargets(), isCut = true)
+                            }
                         },
                         onDeleteSelected = {
                             viewModel.onToolbarAction(com.example.data.ToolbarActionId.DELETE)

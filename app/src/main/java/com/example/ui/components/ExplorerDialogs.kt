@@ -659,7 +659,7 @@ private fun ContextMenuBottomSheet(
                 val archivePath = node.archiveFilePath.orEmpty()
                 val entryRel = node.archiveEntryPath.orEmpty().trim('/')
                 val isWritableZip = remember(archivePath) {
-                    archivePath.isNotEmpty() && ArchiveEngine.isWritableZipArchive(File(archivePath))
+                    archivePath.isNotEmpty() && ArchiveEngine.isWritableZipExtension(archivePath)
                 }
                 val paneSelectedArchiveRels = state.paneState(pane).selectedPaths
                     .filter { it.startsWith("archive://$archivePath::") }
@@ -904,8 +904,8 @@ private fun ContextMenuBottomSheet(
                             onClick = { viewModel.openArchiveBrowser(realFile) }
                         )
                     } else if (!node.isDirectory && FileFormatters.isSupportedArchive(realFile.name)) {
-                        val isWritableZipFile = remember(realFile.absolutePath) {
-                            ArchiveEngine.isWritableZipArchive(realFile)
+                        val isWritableZipFile = remember(realFile.name) {
+                            ArchiveEngine.isWritableZipExtension(realFile.name)
                         }
                         ContextActionRow(
                             icon = Icons.Filled.FolderZip,
