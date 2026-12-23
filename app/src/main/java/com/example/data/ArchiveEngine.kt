@@ -219,26 +219,45 @@ object ArchiveEngine {
         }
     }
 
+    private const val ZIP4J_IO_BUFFER_BYTES = 256 * 1024
+
+    private fun openZip4j(archiveFile: File, password: String?): Zip4jFile {
+        val z = if (!password.isNullOrEmpty()) {
+            Zip4jFile(archiveFile, password.toCharArray())
+        } else {
+            Zip4jFile(archiveFile)
+        }
+        z.bufferSize = ZIP4J_IO_BUFFER_BYTES
+        return z
+    }
+
     private suspend fun awaitZip4jMonitor(
         zip4j: Zip4jFile,
         totalFiles: Int,
-        fallbackTotalBytes: Long,
+        expectedTotalBytes: Long,
         defaultLabel: String,
         startMs: Long,
+        preferExpectedTotal: Boolean = false,
         onProgress: ((TransferProgressUpdate) -> Unit)?
     ) {
         val pm = zip4j.progressMonitor
+        val safeExpected = expectedTotalBytes.coerceAtLeast(1L)
         try {
             while (pm.state == ProgressMonitor.State.BUSY) {
                 currentCoroutineContext().ensureActive()
-                val totalWork = pm.totalWork.takeIf { it > 0L } ?: fallbackTotalBytes.coerceAtLeast(1L)
-                val workDone = pm.workCompleted.coerceIn(0L, totalWork)
-                val pct = pm.percentDone.coerceIn(0, 100)
+                val rawWorkDone = pm.workCompleted.coerceAtLeast(0L)
+                val totalWork = if (preferExpectedTotal) {
+                    maxOf(safeExpected, rawWorkDone)
+                } else {
+                    pm.totalWork.takeIf { it > 0L } ?: maxOf(safeExpected, rawWorkDone)
+                }
+                val workDone = rawWorkDone.coerceIn(0L, totalWork)
                 val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                 val speed = (workDone * 1000L) / elapsed
                 val remaining = (totalWork - workDone).coerceAtLeast(0L)
                 val eta = if (speed > 0L) (remaining * 1000L) / speed else -1L
-                val estCompletedFiles = ((pct * totalFiles) / 100).coerceIn(0, totalFiles)
+                val frac = (workDone.toDouble() / totalWork.toDouble()).coerceIn(0.0, 1.0)
+                val estCompletedFiles = (frac * totalFiles).toInt().coerceIn(0, totalFiles)
                 val activeName = pm.fileName
                     ?.takeIf { it.isNotBlank() }
                     ?.substringAfterLast('/')
@@ -256,13 +275,12 @@ object ArchiveEngine {
                         etaMs = eta
                     )
                 )
-                delay(110L)
+                delay(100L)
             }
         } catch (ce: CancellationException) {
             pm.isCancelAllTasks = true
-            // Give Zip4j a brief moment to close streams & delete its temp archive cleanly
             var waitCount = 0
-            while (pm.state == ProgressMonitor.State.BUSY && waitCount < 30) {
+            while (pm.state == ProgressMonitor.State.BUSY && waitCount < 40) {
                 try {
                     Thread.sleep(50L)
                 } catch (_: InterruptedException) {
@@ -325,68 +343,72 @@ object ArchiveEngine {
             }
 
             val startMs = System.currentTimeMillis()
-            val zip4j = if (!password.isNullOrEmpty()) {
-                Zip4jFile(archiveFile, password.toCharArray())
-            } else {
-                Zip4jFile(archiveFile)
-            }
-
-            val allHeaders = zip4j.fileHeaders.orEmpty()
             val matchedHeaders = LinkedHashSet<String>()
-            for (header in allHeaders) {
-                currentCoroutineContext().ensureActive()
-                val rawName = header.fileName ?: continue
-                val norm = rawName.replace('\\', '/').trim('/')
-                if (norm.isEmpty()) continue
-                val matches = cleanTargets.any { target ->
-                    norm == target || norm.startsWith("$target/")
-                }
-                if (matches) {
-                    matchedHeaders.add(rawName)
-                }
-            }
+            var removedCompressedBytes = 0L
 
-            if (matchedHeaders.isEmpty()) {
-                error("Item tidak ditemukan di dalam arsip ZIP")
-            }
+            openZip4j(archiveFile, password).use { zip4j ->
+                val allHeaders = zip4j.fileHeaders.orEmpty()
+                for (header in allHeaders) {
+                    currentCoroutineContext().ensureActive()
+                    val rawName = header.fileName ?: continue
+                    val norm = rawName.replace('\\', '/').trim('/')
+                    if (norm.isEmpty()) continue
+                    val matches = cleanTargets.any { target ->
+                        norm == target || norm.startsWith("$target/")
+                    }
+                    if (matches) {
+                        matchedHeaders.add(rawName)
+                        removedCompressedBytes += header.compressedSize.coerceAtLeast(0L)
+                    }
+                }
 
-            val archiveSizeBytes = archiveFile.length().coerceAtLeast(1L)
-            val firstLabel = matchedHeaders.first().trimEnd('/').substringAfterLast('/')
-            onProgress?.invoke(
-                TransferProgressUpdate(
-                    currentFileName = firstLabel,
-                    completedFiles = 0,
-                    totalFiles = matchedHeaders.size,
-                    bytesTransferred = 0L,
-                    totalBytes = archiveSizeBytes,
-                    speedBytesPerSec = 0L,
-                    elapsedMs = 0L,
-                    etaMs = -1L
+                if (matchedHeaders.isEmpty()) {
+                    error("Item tidak ditemukan di dalam arsip ZIP")
+                }
+
+                // Zip4j copies only the KEPT bytes to the temp ZIP (not the deleted bytes),
+                // so using remaining bytes makes 0% -> 100% progress accurate even on 2GB+ ROM ZIPs.
+                val expectedCopyBytes = (archiveFile.length() - removedCompressedBytes)
+                    .coerceAtLeast(1L)
+                val firstLabel = matchedHeaders.first().trimEnd('/').substringAfterLast('/')
+                onProgress?.invoke(
+                    TransferProgressUpdate(
+                        currentFileName = firstLabel,
+                        completedFiles = 0,
+                        totalFiles = matchedHeaders.size,
+                        bytesTransferred = 0L,
+                        totalBytes = expectedCopyBytes,
+                        speedBytesPerSec = 0L,
+                        elapsedMs = 0L,
+                        etaMs = -1L
+                    )
                 )
-            )
 
-            // Run Zip4j raw-stream removal on background thread with live progress & cancel support
-            zip4j.isRunInThread = true
-            zip4j.removeFiles(matchedHeaders.toList())
-            awaitZip4jMonitor(
-                zip4j = zip4j,
-                totalFiles = matchedHeaders.size,
-                fallbackTotalBytes = archiveSizeBytes,
-                defaultLabel = firstLabel,
-                startMs = startMs,
-                onProgress = onProgress
-            )
+                zip4j.isRunInThread = true
+                zip4j.removeFiles(matchedHeaders.toList())
+                awaitZip4jMonitor(
+                    zip4j = zip4j,
+                    totalFiles = matchedHeaders.size,
+                    expectedTotalBytes = expectedCopyBytes,
+                    defaultLabel = firstLabel,
+                    startMs = startMs,
+                    preferExpectedTotal = true,
+                    onProgress = onProgress
+                )
+            }
+
             refreshZipListingCacheNow(archiveFile, password)
 
+            val finalBytes = archiveFile.length().coerceAtLeast(1L)
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             onProgress?.invoke(
                 TransferProgressUpdate(
                     currentFileName = archiveFile.name,
                     completedFiles = matchedHeaders.size,
                     totalFiles = matchedHeaders.size,
-                    bytesTransferred = archiveSizeBytes,
-                    totalBytes = archiveSizeBytes,
-                    speedBytesPerSec = (archiveSizeBytes * 1000L) / elapsed,
+                    bytesTransferred = finalBytes,
+                    totalBytes = finalBytes,
+                    speedBytesPerSec = (finalBytes * 1000L) / elapsed,
                     elapsedMs = elapsed,
                     etaMs = 0L
                 )
@@ -466,18 +488,14 @@ object ArchiveEngine {
                 error("Tidak ada isi file untuk ditambahkan ke ZIP")
             }
 
-            fun newZip4j(): Zip4jFile = if (!password.isNullOrEmpty()) {
-                Zip4jFile(archiveFile, password.toCharArray())
-            } else {
-                Zip4jFile(archiveFile)
-            }
-
             val startMs = System.currentTimeMillis()
             val safeTotalBytes = totalBytes.coerceAtLeast(1L)
 
             // Step 1: If any destination paths already exist inside the ZIP, remove them all
             // in ONE single pass (instead of rewriting the entire ZIP once per colliding file!).
-            val existingHeaders = runCatching { newZip4j().fileHeaders.orEmpty() }.getOrDefault(emptyList())
+            val existingHeaders = runCatching {
+                openZip4j(archiveFile, password).use { it.fileHeaders.orEmpty() }
+            }.getOrDefault(emptyList())
             val existingNormSet = existingHeaders.mapNotNull { it.fileName?.replace('\\', '/')?.trim('/') }.toHashSet()
             val collidingHeaders = existingHeaders.mapNotNull { fh ->
                 val raw = fh.fileName ?: return@mapNotNull null
@@ -485,16 +503,23 @@ object ArchiveEngine {
                 if (norm in allPlannedNormPaths && !raw.endsWith("/")) raw else null
             }
             if (collidingHeaders.isNotEmpty()) {
-                val removeZip = newZip4j().apply { isRunInThread = true }
-                removeZip.removeFiles(collidingHeaders)
-                awaitZip4jMonitor(
-                    zip4j = removeZip,
-                    totalFiles = collidingHeaders.size,
-                    fallbackTotalBytes = archiveFile.length().coerceAtLeast(1L),
-                    defaultLabel = "Menimpa ${collidingHeaders.size} item...",
-                    startMs = startMs,
-                    onProgress = onProgress
-                )
+                val collidingBytes = existingHeaders
+                    .filter { it.fileName in collidingHeaders }
+                    .sumOf { it.compressedSize.coerceAtLeast(0L) }
+                val expectedKeepBytes = (archiveFile.length() - collidingBytes).coerceAtLeast(1L)
+                openZip4j(archiveFile, password).use { removeZip ->
+                    removeZip.isRunInThread = true
+                    removeZip.removeFiles(collidingHeaders)
+                    awaitZip4jMonitor(
+                        zip4j = removeZip,
+                        totalFiles = collidingHeaders.size,
+                        expectedTotalBytes = expectedKeepBytes,
+                        defaultLabel = "Menimpa ${collidingHeaders.size} item...",
+                        startMs = startMs,
+                        preferExpectedTotal = true,
+                        onProgress = onProgress
+                    )
+                }
             }
 
             // Step 2: Append grouped files in minimal Zip4j batch calls (single open + append per group!)
@@ -518,55 +543,59 @@ object ArchiveEngine {
                         aesKeyStrength = AesKeyStrength.KEY_STRENGTH_256
                     }
                 }
-                val batchZip = newZip4j().apply { isRunInThread = true }
-                batchZip.addFiles(batchFiles, params)
-                awaitZip4jMonitor(
-                    zip4j = batchZip,
-                    totalFiles = totalItemCount,
-                    fallbackTotalBytes = groupBytes,
-                    defaultLabel = batchFiles.first().name,
-                    startMs = startMs,
-                    onProgress = { sub ->
-                        val overallBytes = (bytesBeforeGroup + sub.bytesTransferred).coerceAtMost(safeTotalBytes)
-                        val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                        val speed = (overallBytes * 1000L) / elapsed
-                        val remaining = (safeTotalBytes - overallBytes).coerceAtLeast(0L)
-                        val eta = if (speed > 0L) (remaining * 1000L) / speed else -1L
-                        val subCompleted = ((sub.bytesTransferred * batchFiles.size) / sub.totalBytes.coerceAtLeast(1L)).toInt()
-                            .coerceIn(0, batchFiles.size)
-                        onProgress?.invoke(
-                            TransferProgressUpdate(
-                                currentFileName = sub.currentFileName,
-                                completedFiles = (completedBeforeGroup + subCompleted).coerceAtMost(totalItemCount),
-                                totalFiles = totalItemCount,
-                                bytesTransferred = overallBytes,
-                                totalBytes = safeTotalBytes,
-                                speedBytesPerSec = speed,
-                                elapsedMs = elapsed,
-                                etaMs = eta
+                openZip4j(archiveFile, password).use { batchZip ->
+                    batchZip.isRunInThread = true
+                    batchZip.addFiles(batchFiles, params)
+                    awaitZip4jMonitor(
+                        zip4j = batchZip,
+                        totalFiles = totalItemCount,
+                        expectedTotalBytes = groupBytes,
+                        defaultLabel = batchFiles.first().name,
+                        startMs = startMs,
+                        onProgress = { sub ->
+                            val overallBytes = (bytesBeforeGroup + sub.bytesTransferred).coerceAtMost(safeTotalBytes)
+                            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            val speed = (overallBytes * 1000L) / elapsed
+                            val remaining = (safeTotalBytes - overallBytes).coerceAtLeast(0L)
+                            val eta = if (speed > 0L) (remaining * 1000L) / speed else -1L
+                            val subCompleted = ((sub.bytesTransferred * batchFiles.size) / sub.totalBytes.coerceAtLeast(1L)).toInt()
+                                .coerceIn(0, batchFiles.size)
+                            onProgress?.invoke(
+                                TransferProgressUpdate(
+                                    currentFileName = sub.currentFileName,
+                                    completedFiles = (completedBeforeGroup + subCompleted).coerceAtMost(totalItemCount),
+                                    totalFiles = totalItemCount,
+                                    bytesTransferred = overallBytes,
+                                    totalBytes = safeTotalBytes,
+                                    speedBytesPerSec = speed,
+                                    elapsedMs = elapsed,
+                                    etaMs = eta
+                                )
                             )
-                        )
-                    }
-                )
+                        }
+                    )
+                }
                 completedBeforeGroup += batchFiles.size
                 bytesBeforeGroup += groupBytes
             }
 
             // Step 3: Add any empty directory entries cleanly (STORE, entrySize=0, skip if already exists)
             if (emptyDirEntries.isNotEmpty()) {
-                val dirZip = newZip4j().apply { isRunInThread = false }
-                for (dirEntry in emptyDirEntries) {
-                    currentCoroutineContext().ensureActive()
-                    val normDir = dirEntry.trim('/')
-                    if (normDir in existingNormSet) continue
-                    val params = ZipParameters().apply {
-                        compressionMethod = CompressionMethod.STORE
-                        isOverrideExistingFilesInZip = false
-                        fileNameInZip = dirEntry
-                        entrySize = 0L
+                openZip4j(archiveFile, password).use { dirZip ->
+                    dirZip.isRunInThread = false
+                    for (dirEntry in emptyDirEntries) {
+                        currentCoroutineContext().ensureActive()
+                        val normDir = dirEntry.trim('/')
+                        if (normDir in existingNormSet) continue
+                        val params = ZipParameters().apply {
+                            compressionMethod = CompressionMethod.STORE
+                            isOverrideExistingFilesInZip = false
+                            fileNameInZip = dirEntry
+                            entrySize = 0L
+                        }
+                        dirZip.addStream(ByteArrayInputStream(ByteArray(0)), params)
+                        completedBeforeGroup++
                     }
-                    dirZip.addStream(ByteArrayInputStream(ByteArray(0)), params)
-                    completedBeforeGroup++
                 }
             }
 
@@ -613,22 +642,19 @@ object ArchiveEngine {
             }
             val cleanParent = sanitizeZipRelativePath(parentSubDir)
             val entryRel = if (cleanParent.isEmpty()) cleanName else "$cleanParent/$cleanName"
-            val zip4j = if (!password.isNullOrEmpty()) {
-                Zip4jFile(archiveFile, password.toCharArray())
-            } else {
-                Zip4jFile(archiveFile)
-            }
-            val alreadyExists = runCatching { zip4j.fileHeaders.orEmpty() }
-                .getOrDefault(emptyList())
-                .any { it.fileName?.replace('\\', '/')?.trim('/') == entryRel }
-            if (!alreadyExists) {
-                val params = ZipParameters().apply {
-                    compressionMethod = CompressionMethod.STORE
-                    isOverrideExistingFilesInZip = false
-                    fileNameInZip = "$entryRel/"
-                    entrySize = 0L
+            openZip4j(archiveFile, password).use { zip4j ->
+                val alreadyExists = runCatching { zip4j.fileHeaders.orEmpty() }
+                    .getOrDefault(emptyList())
+                    .any { it.fileName?.replace('\\', '/')?.trim('/') == entryRel }
+                if (!alreadyExists) {
+                    val params = ZipParameters().apply {
+                        compressionMethod = CompressionMethod.STORE
+                        isOverrideExistingFilesInZip = false
+                        fileNameInZip = "$entryRel/"
+                        entrySize = 0L
+                    }
+                    zip4j.addStream(ByteArrayInputStream(ByteArray(0)), params)
                 }
-                zip4j.addStream(ByteArrayInputStream(ByteArray(0)), params)
             }
             refreshZipListingCacheNow(archiveFile, password)
             entryRel
