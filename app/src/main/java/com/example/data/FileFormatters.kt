@@ -23,7 +23,7 @@ object FileFormatters {
     private val docxExt = setOf("docx")
     private val xlsxExt = setOf("xlsx", "csv", "tsv")
     private val pptxExt = setOf("pptx")
-    private val apkPackageExt = setOf("apk", "apks", "apkm", "xapk")
+    private val apkPackageExt = setOf("apk", "apks", "apkm", "xapk", "aab")
     private val htmlExt = setOf("html", "htm", "xhtml", "shtml")
     private val dbExt = setOf("db", "sqlite", "sqlite3")
     private val textExt = setOf(
@@ -84,6 +84,11 @@ object FileFormatters {
     fun isSplitApkBundle(name: String): Boolean {
         val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
         return ext == "apks" || ext == "apkm" || ext == "xapk"
+    }
+
+    fun isAabBundleFile(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return ext == "aab"
     }
 
     fun isSpreadsheetFile(name: String): Boolean {
@@ -217,7 +222,7 @@ object FileFormatters {
             "ods" -> "application/vnd.oasis.opendocument.spreadsheet"
             "odp" -> "application/vnd.oasis.opendocument.presentation"
             "epub" -> "application/epub+zip"
-            "zip", "apks", "apkm", "xapk", "cbz" -> "application/zip"
+            "zip", "apks", "apkm", "xapk", "aab", "cbz" -> "application/zip"
             "jar" -> "application/java-archive"
             "rar" -> "application/vnd.rar"
             "7z" -> "application/x-7z-compressed"

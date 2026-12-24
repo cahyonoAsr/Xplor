@@ -181,7 +181,7 @@ object ArchiveEngine {
         "mp4", "m4v", "mkv", "mov", "avi", "webm", "3gp", "ts",
         "mp3", "aac", "m4a", "ogg", "opus", "flac", "wma",
         "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif",
-        "zip", "cbz", "jar", "apk", "apks", "apkm", "xapk", "rar", "7z", "gz", "tgz", "bz2", "xz", "lzma",
+        "zip", "cbz", "jar", "apk", "apks", "apkm", "xapk", "aab", "rar", "7z", "gz", "tgz", "bz2", "xz", "lzma",
         "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp"
     )
 

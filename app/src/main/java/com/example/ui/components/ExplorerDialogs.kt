@@ -57,6 +57,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -389,6 +390,12 @@ fun ExplorerDialogHost(
                 onInstall = {
                     viewModel.installApkFile(dialog.filePath, onPermissionRequired = onRequestInstallPackagesPermission)
                 },
+                onInstallPath = { path ->
+                    viewModel.installApkFile(path, onPermissionRequired = onRequestInstallPackagesPermission)
+                },
+                onExtractAab = { deviceAbiOnly ->
+                    viewModel.extractAabPackage(dialog.filePath, deviceAbiOnly = deviceAbiOnly)
+                },
                 onOpenAsZip = {
                     viewModel.dismissDialog()
                     viewModel.openArchiveBrowser(File(dialog.filePath))
@@ -399,6 +406,9 @@ fun ExplorerDialogHost(
                 },
                 onShowProperties = {
                     viewModel.showProperties(File(dialog.filePath))
+                },
+                onCommandCopied = { label ->
+                    viewModel.showToastMessage("$label disalin ke papan klip")
                 },
                 onGrantInstallPermission = onRequestInstallPackagesPermission
             )
@@ -891,10 +901,11 @@ private fun ContextMenuBottomSheet(
                     )
 
                     if (!node.isDirectory && FileFormatters.isApkPackageFile(realFile.name)) {
+                        val isAabFile = FileFormatters.isAabBundleFile(realFile.name)
                         ContextActionRow(
                             icon = Icons.Filled.InstallMobile,
                             tint = FileTypeColors.Apk,
-                            label = strings.installApk,
+                            label = if (isAabFile) "Instal / Info AAB" else strings.installApk,
                             onClick = { viewModel.openApkActionsSheet(realFile) }
                         )
                         ContextActionRow(
@@ -1941,12 +1952,16 @@ private fun ApkFileActionsBottomSheet(
     strings: XplorStrings,
     onDismiss: () -> Unit,
     onInstall: () -> Unit,
+    onInstallPath: (String) -> Unit,
+    onExtractAab: (deviceAbiOnly: Boolean) -> Unit,
     onOpenAsZip: () -> Unit,
     onShare: () -> Unit,
     onShowProperties: () -> Unit,
+    onCommandCopied: (String) -> Unit,
     onGrantInstallPermission: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val isAab = remember(fileName) { FileFormatters.isAabBundleFile(fileName) }
     val canInstall = remember(filePath) { ApkInstallerEngine.canInstallPackages(context) }
     val apkIcon by produceState<ImageBitmap?>(initialValue = AppIconCache.peekApkFileIcon(filePath), filePath) {
         if (value == null && fileName.endsWith(".apk", ignoreCase = true)) {
@@ -2002,10 +2017,13 @@ private fun ApkFileActionsBottomSheet(
                                 if (isNotEmpty()) append(" ($code)")
                             }
                             if (isNotEmpty()) append(" · ")
-                            if (metadata?.isSplitBundle == true) {
+                            if (isAab) {
+                                append("Android App Bundle (.aab) · ")
+                            } else if (metadata?.isSplitBundle == true) {
                                 append("Split Bundle (${metadata.splitApkCount} APK) · ")
                             }
                             append(FileFormatters.formatBytes(metadata?.fileSizeBytes ?: File(filePath).length()))
+                            metadata?.minSdk?.let { append(" · min $it") }
                             metadata?.targetSdk?.let { append(" · SDK $it") }
                             metadata?.packageName?.takeIf { it.isNotBlank() }?.let { append("\n$it") }
                         },
@@ -2017,7 +2035,7 @@ private fun ApkFileActionsBottomSheet(
                 }
             }
 
-            if (!canInstall) {
+            if (!canInstall && (!isAab || metadata?.aabInfo?.canDirectInstall == true || metadata?.aabInfo?.siblingInstallables?.isNotEmpty() == true)) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
@@ -2046,29 +2064,60 @@ private fun ApkFileActionsBottomSheet(
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp)
-            ) {
-                Button(
-                    onClick = onInstall,
+            val aabInfo = metadata?.aabInfo
+            if (isAab && aabInfo != null) {
+                AabInstallerSheetContent(
+                    fileName = fileName,
+                    aabInfo = aabInfo,
+                    openAsZipLabel = strings.openAsZip,
+                    onInstallDirect = onInstall,
+                    onInstallSibling = { pkg -> onInstallPath(pkg.path) },
+                    onExtractAll = { onExtractAab(false) },
+                    onExtractDeviceAbi = { onExtractAab(true) },
+                    onOpenAsZip = onOpenAsZip,
+                    onCommandCopied = onCommandCopied
+                )
+            } else if (isAab) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
                     modifier = Modifier
-                        .weight(1f)
-                        .testTag("apk_install_primary_btn")
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp)
                 ) {
-                    Icon(Icons.Filled.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(strings.installApk, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "Memeriksa struktur Android App Bundle...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-                FilledTonalButton(
-                    onClick = onOpenAsZip,
-                    modifier = Modifier.testTag("apk_open_as_zip_btn")
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Filled.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(strings.openAsZip, maxLines = 1)
+                    Button(
+                        onClick = onInstall,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("apk_install_primary_btn")
+                    ) {
+                        Icon(Icons.Filled.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.installApk, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    FilledTonalButton(
+                        onClick = onOpenAsZip,
+                        modifier = Modifier.testTag("apk_open_as_zip_btn")
+                    ) {
+                        Icon(Icons.Filled.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.openAsZip, maxLines = 1)
+                    }
                 }
             }
 

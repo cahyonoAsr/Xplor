@@ -153,7 +153,8 @@ data class ApkPackageMetadata(
     val targetSdk: Int? = null,
     val fileSizeBytes: Long,
     val isSplitBundle: Boolean,
-    val splitApkCount: Int
+    val splitApkCount: Int,
+    val aabInfo: AabBundleInfo? = null
 )
 
 data class InstalledAppDetailedInfo(
@@ -245,6 +246,7 @@ sealed interface ApkInstallLaunchOutcome {
     data object PermissionRequired : ApkInstallLaunchOutcome
     data class Launched(val message: String) : ApkInstallLaunchOutcome
     data class Failed(val error: String) : ApkInstallLaunchOutcome
+    data class AabRequiresConversion(val filePath: String, val message: String) : ApkInstallLaunchOutcome
 }
 
 object ApkInstallerEngine {
@@ -268,6 +270,22 @@ object ApkInstallerEngine {
     suspend fun inspectPackageFile(context: Context, file: File): ApkPackageMetadata =
         withContext(Dispatchers.IO) {
             val lower = file.name.lowercase(Locale.ROOT)
+            if (lower.endsWith(".aab")) {
+                val aab = AabBundleEngine.inspect(file)
+                return@withContext ApkPackageMetadata(
+                    fileName = file.name,
+                    appLabel = aab.appLabel?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension,
+                    packageName = aab.packageName,
+                    versionName = aab.versionName,
+                    versionCode = aab.versionCode,
+                    minSdk = aab.minSdk,
+                    targetSdk = aab.targetSdk,
+                    fileSizeBytes = file.length(),
+                    isSplitBundle = aab.embeddedApkCount > 0,
+                    splitApkCount = aab.embeddedApkCount,
+                    aabInfo = aab
+                )
+            }
             val isSingleApk = lower.endsWith(".apk")
             if (isSingleApk) {
                 val pm = context.packageManager
@@ -361,6 +379,27 @@ object ApkInstallerEngine {
                         err.message ?: sessionRes.exceptionOrNull()?.message ?: "Gagal memasang APK"
                     )
                 }
+            )
+        }
+
+        if (lower.endsWith(".aab")) {
+            val aab = AabBundleEngine.inspect(file)
+            if (aab.canDirectInstall) {
+                val directRes = installSplitBundleViaSession(context, file)
+                return@withContext directRes.fold(
+                    onSuccess = { count ->
+                        ApkInstallLaunchOutcome.Launched(
+                            "Menyiapkan pemasangan ($count APK) dari ${file.name}..."
+                        )
+                    },
+                    onFailure = { err ->
+                        ApkInstallLaunchOutcome.Failed(err.message ?: "Gagal memasang paket AAB")
+                    }
+                )
+            }
+            return@withContext ApkInstallLaunchOutcome.AabRequiresConversion(
+                filePath = file.absolutePath,
+                message = "File AAB perlu dikonversi ke .apks/.apk via bundletool sebelum dapat dipasang di Android."
             )
         }
 

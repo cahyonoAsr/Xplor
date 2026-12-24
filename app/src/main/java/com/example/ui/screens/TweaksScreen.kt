@@ -248,7 +248,7 @@ fun TweaksScreen(
             item {
                 TweakSwitchCard(
                     title = "Buka APK sebagai ZIP",
-                    subtitle = "Buka file .apk/.apks/.apkm sebagai arsip ZIP saat diketuk (nonaktif = pasang aplikasi).",
+                    subtitle = "Buka file .apk/.apks/.apkm/.aab sebagai arsip ZIP saat diketuk (nonaktif = pasang / info paket).",
                     checked = settings.openApkAsZip,
                     testTag = "tweak_open_apk_as_zip",
                     onCheckedChange = { v -> onUpdate { it.copy(openApkAsZip = v) } }

@@ -201,6 +201,13 @@ fun ArchiveBrowserScreen(
     val methodsSummary = archiveStats[5] as String
 
     val canExtractSome = remember(listing) { listing.entries.any { it.canExtractNatively } }
+    val isAabBundle = remember(listing, filePath) {
+        FileFormatters.isAabBundleFile(filePath) ||
+            listing.entries.any {
+                it.name.equals("BundleConfig.pb", ignoreCase = true) ||
+                    it.name.equals("base/manifest/AndroidManifest.xml", ignoreCase = true)
+            }
+    }
     val apkInstallCount = remember(listing) {
         if (!listing.formatLabel.contains("ZIP", ignoreCase = true)) {
             0
@@ -497,10 +504,14 @@ fun ArchiveBrowserScreen(
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        if (apkInstallCount > 0) {
+                        if (apkInstallCount > 0 || isAabBundle) {
                             ArchiveToolChip(
                                 icon = Icons.Filled.Android,
-                                label = if (apkInstallCount > 1) "${strings.installFromZip} ($apkInstallCount)" else strings.installApk,
+                                label = when {
+                                    apkInstallCount > 1 -> "${strings.installFromZip} ($apkInstallCount)"
+                                    isAabBundle && apkInstallCount == 0 -> "Instal / Info AAB"
+                                    else -> strings.installApk
+                                },
                                 accent = FileTypeColors.Apk,
                                 emphasized = true,
                                 modifier = Modifier.testTag("archive_install_apk_btn"),

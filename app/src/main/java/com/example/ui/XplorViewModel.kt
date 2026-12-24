@@ -1313,6 +1313,46 @@ class XplorViewModel(application: Application) : AndroidViewModel(application) {
                 is ApkInstallLaunchOutcome.Failed -> {
                     showMessage(outcome.error)
                 }
+                is ApkInstallLaunchOutcome.AabRequiresConversion -> {
+                    if (_uiState.value.screen !is XplorScreen.Explorer) {
+                        navigateBackToExplorer()
+                    }
+                    showMessage(outcome.message)
+                    openApkActionsSheet(File(outcome.filePath))
+                }
+            }
+        }
+    }
+
+    fun extractAabPackage(filePath: String, deviceAbiOnly: Boolean) {
+        val aabFile = File(filePath)
+        val parent = aabFile.parentFile ?: run {
+            showMessage("Folder induk tidak ditemukan")
+            return
+        }
+        val suffix = if (deviceAbiOnly) "_aab_device" else "_aab_extracted"
+        val targetDir = File(parent, "${aabFile.nameWithoutExtension}$suffix")
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    dialog = null,
+                    isBusy = true,
+                    busyMessage = if (deviceAbiOnly) "Mengekstrak AAB (ABI perangkat)..." else "Mengekstrak seluruh isi AAB..."
+                )
+            }
+            val result = com.example.data.AabBundleEngine.extractAabContents(
+                aabFile = aabFile,
+                targetDir = targetDir,
+                deviceAbiOnly = deviceAbiOnly
+            )
+            _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+            result.onSuccess { count ->
+                vibrateIfEnabled()
+                revealLocalDestInPane(_uiState.value.activePane, targetDir)
+                refreshBothPanes()
+                showMessage("$count file diekstrak ke ${targetDir.name}")
+            }.onFailure { err ->
+                showMessage(err.message ?: "Gagal mengekstrak file AAB")
             }
         }
     }
