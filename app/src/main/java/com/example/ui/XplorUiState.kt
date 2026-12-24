@@ -125,6 +125,13 @@ sealed interface XplorDialog {
         val fileName: String,
         val metadata: ApkPackageMetadata? = null
     ) : XplorDialog
+    data class ShareCopyToFolder(
+        val uris: List<android.net.Uri>,
+        val filePreviews: List<Pair<String, Long>> = emptyList(),
+        val sharedText: String? = null,
+        val sharedSubject: String? = null,
+        val initialFolderPath: String
+    ) : XplorDialog
 }
 
 @Immutable

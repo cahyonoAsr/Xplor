@@ -2453,6 +2453,154 @@ class XplorViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val uris = extractShareUrisFromIntent(intent)
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+        val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.takeIf { it.isNotBlank() }
+        if (uris.isEmpty() && sharedText == null) {
+            showMessage("Tidak ada file atau teks yang dapat disalin dari berbagi")
+            return
+        }
+
+        val initialDir = resolveTargetDirectory(_uiState.value.activePane)
+            ?: StorageCleanupManager.getPublicDownloadDirOrNull()
+            ?: repo.workspaceRoot
+
+        _uiState.update {
+            it.copy(
+                screen = XplorScreen.Explorer,
+                dialog = XplorDialog.ShareCopyToFolder(
+                    uris = uris,
+                    filePreviews = emptyList(),
+                    sharedText = sharedText,
+                    sharedSubject = sharedSubject,
+                    initialFolderPath = initialDir.absolutePath
+                )
+            )
+        }
+
+        if (uris.isNotEmpty()) {
+            viewModelScope.launch {
+                val previews = repo.inspectIncomingUris(uris).map { it.displayName to it.sizeBytes }
+                _uiState.update { cur ->
+                    val active = cur.dialog as? XplorDialog.ShareCopyToFolder
+                    if (active != null && active.uris == uris) {
+                        cur.copy(dialog = active.copy(filePreviews = previews))
+                    } else {
+                        cur
+                    }
+                }
+            }
+        }
+    }
+
+    private fun extractShareUrisFromIntent(intent: Intent): List<Uri> {
+        val unique = LinkedHashSet<Uri>()
+        if (intent.action == Intent.ACTION_SEND) {
+            val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (streamUri != null) unique.add(streamUri)
+        } else if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            list?.forEach { unique.add(it) }
+        }
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { unique.add(it) }
+            }
+        }
+        return unique.toList()
+    }
+
+    fun listQuickFoldersForSharePicker(): List<Pair<String, File>> {
+        val state = _uiState.value
+        val activeDir = resolveTargetDirectory(state.activePane)
+        val oppositeDir = resolveTargetDirectory(state.oppositePane)
+        return repo.listQuickFoldersForPicker(activeDir = activeDir, oppositeDir = oppositeDir)
+    }
+
+    suspend fun listSubdirectoriesForSharePicker(dir: File): Result<List<File>> =
+        repo.listSubdirectoriesForPicker(dir)
+
+    suspend fun createFolderForSharePicker(parentDir: File, folderName: String): Result<File> {
+        val res = repo.createFolder(parentDir, folderName)
+        res.onSuccess { refreshBothPanes(clearDirCache = true) }
+        return res
+    }
+
+    fun confirmCopySharedToFolder(dialog: XplorDialog.ShareCopyToFolder, destDir: File) {
+        val uris = dialog.uris
+        val sharedText = dialog.sharedText
+        val sharedSubject = dialog.sharedSubject
+
+        if (uris.isEmpty()) {
+            if (sharedText.isNullOrBlank()) {
+                _uiState.update { it.copy(dialog = null) }
+                return
+            }
+            viewModelScope.launch {
+                _uiState.update { it.copy(dialog = null, isBusy = true, busyMessage = "Menyimpan teks ke ${destDir.name}...") }
+                val res = repo.saveSharedTextToDirectory(destDir, sharedSubject, sharedText)
+                _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+                res.onSuccess { savedFile ->
+                    vibrateIfEnabled()
+                    revealLocalDestInPane(_uiState.value.activePane, destDir)
+                    refreshBothPanes(clearDirCache = true)
+                    showMessage("${savedFile.name} disalin ke ${destDir.name}")
+                }.onFailure { err ->
+                    showMessage(err.message ?: "Gagal menyimpan file ke ${destDir.name}")
+                }
+            }
+            return
+        }
+
+        _uiState.update { it.copy(dialog = null) }
+        val transferId = startTransferSession(
+            operationLabel = "Menyalin ke ${destDir.name}",
+            destDir = destDir,
+            initialFileName = dialog.filePreviews.firstOrNull()?.first ?: "${uris.size} file",
+            initialTotalFiles = uris.size
+        ) ?: return
+
+        transferJob = viewModelScope.launch {
+            try {
+                val res = repo.importUrisToDirectory(
+                    uris = uris,
+                    destDir = destDir,
+                    onProgress = { update -> publishTransferUpdate(transferId, update) }
+                )
+                res.onSuccess { count ->
+                    finishTransferSession(transferId)
+                    revealLocalDestInPane(_uiState.value.activePane, destDir)
+                    vibrateIfEnabled()
+                    showMessage("$count file berhasil disalin ke ${destDir.name}")
+                    refreshBothPanes(clearDirCache = true)
+                }.onFailure { err ->
+                    dismissTransfer()
+                    showMessage(err.message ?: "Gagal menyalin file ke ${destDir.name}")
+                }
+            } catch (_: CancellationException) {
+                dismissTransfer()
+                showMessage("Penyalinan dibatalkan")
+                refreshBothPanes(clearDirCache = true)
+            }
+        }
+    }
+
 
     fun renameItem(targetPath: String, newName: String) {
         if (targetPath.startsWith("tailscale://")) {

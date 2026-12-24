@@ -2827,14 +2827,42 @@ class LocalFileRepository(private val context: Context) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
+        val selfCopyIntent = resolveSelfCopyToFolderIntent(effectiveContext, intent)
         val chooser = Intent.createChooser(intent, displayName).apply {
             clipData = clip
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (selfCopyIntent != null) {
+                putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(selfCopyIntent))
+            }
             if (activity == null) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
         effectiveContext.startActivity(chooser)
+    }
+
+    private fun resolveSelfCopyToFolderIntent(ctx: Context, baseSendIntent: Intent): Intent? {
+        val probe = Intent(Intent.ACTION_SEND).apply {
+            type = baseSendIntent.type ?: "*/*"
+            `package` = ctx.packageName
+        }
+        val matches = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ctx.packageManager.queryIntentActivities(
+                probe,
+                android.content.pm.PackageManager.ResolveInfoFlags.of(0L)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            ctx.packageManager.queryIntentActivities(probe, 0)
+        }
+        val info = matches.firstOrNull { it.activityInfo?.name?.endsWith("ShareCopyToFolderAlias") == true }
+            ?: matches.firstOrNull()
+            ?: return null
+        val component = android.content.ComponentName(info.activityInfo.packageName, info.activityInfo.name)
+        return Intent(baseSendIntent).apply {
+            this.component = component
+            `package` = null
+        }
     }
 
     private fun launchViewUri(
@@ -3053,6 +3081,91 @@ class LocalFileRepository(private val context: Context) {
                 throw e
             } catch (t: Throwable) {
                 Result.failure(t)
+            }
+        }
+
+    data class SharedUriPreview(
+        val uri: Uri,
+        val displayName: String,
+        val sizeBytes: Long
+    )
+
+    suspend fun inspectIncomingUris(uris: List<Uri>): List<SharedUriPreview> =
+        withContext(Dispatchers.IO) {
+            uris.map { uri ->
+                val rawName = resolveDisplayName(uri)
+                    .replace('/', '_')
+                    .replace('\\', '_')
+                    .ifBlank { "file_${System.currentTimeMillis()}" }
+                val size = resolveUriSize(uri)
+                SharedUriPreview(uri = uri, displayName = rawName, sizeBytes = size)
+            }
+        }
+
+    suspend fun saveSharedTextToDirectory(
+        destDir: File,
+        subject: String?,
+        text: String
+    ): Result<File> = withContext(HardwareIoEngine.dispatcher) {
+        runCatching {
+            if (!destDir.exists()) destDir.mkdirs()
+            val cleanBase = subject.orEmpty()
+                .replace(Regex("[\\\\/:*?\"<>|\\r\\n]+"), "_")
+                .trim()
+                .take(48)
+                .ifBlank { "Teks_Dibagikan_${System.currentTimeMillis() / 1000}" }
+            val fileName = if (cleanBase.endsWith(".txt", ignoreCase = true)) cleanBase else "$cleanBase.txt"
+            val target = uniqueDestinationFile(destDir, fileName)
+            target.writeText(text, Charsets.UTF_8)
+            invalidateDirCache(destDir.absolutePath)
+            target
+        }
+    }
+
+    fun listQuickFoldersForPicker(activeDir: File?, oppositeDir: File?): List<Pair<String, File>> {
+        val result = mutableListOf<Pair<String, File>>()
+        val seen = HashSet<String>()
+        fun addUnique(label: String, dir: File?) {
+            if (dir == null || !dir.exists() || !dir.isDirectory) return
+            val path = dir.absolutePath
+            if (seen.add(path)) {
+                result.add(label to dir)
+            }
+        }
+
+        addUnique("Panel Aktif (${activeDir?.name.orEmpty()})", activeDir)
+        addUnique("Panel Sebelah (${oppositeDir?.name.orEmpty()})", oppositeDir)
+
+        StorageCleanupManager.getPublicDownloadDirOrNull()?.let { addUnique("Download", it) }
+        val internalRoot = Environment.getExternalStorageDirectory()?.takeIf { it.exists() && it.isDirectory }
+        if (internalRoot != null) {
+            addUnique("Documents", File(internalRoot, Environment.DIRECTORY_DOCUMENTS))
+            addUnique("Pictures", File(internalRoot, Environment.DIRECTORY_PICTURES))
+            addUnique("Movies", File(internalRoot, Environment.DIRECTORY_MOVIES))
+            addUnique("Music", File(internalRoot, Environment.DIRECTORY_MUSIC))
+            addUnique("Internal", internalRoot)
+        }
+        getPrimaryStorageRoots().forEach { (type, root) ->
+            when (type) {
+                RootSectionType.EXTERNAL_SD -> addUnique("SD Card (${root.name})", root)
+                RootSectionType.LOCAL_WORKSPACE -> addUnique("Ruang Kerja Xplor", root)
+                else -> addUnique(root.name.ifBlank { "Penyimpanan" }, root)
+            }
+        }
+        return result
+    }
+
+    suspend fun listSubdirectoriesForPicker(dir: File): Result<List<File>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!dir.exists() || !dir.isDirectory) {
+                    error("Folder tidak ditemukan")
+                }
+                val children = dir.listFiles()
+                    ?: error("Tidak ada izin membaca isi folder ini")
+                children
+                    .filter { it.isDirectory && !it.name.startsWith(".") }
+                    .sortedBy { it.name.lowercase(Locale.ROOT) }
             }
         }
 

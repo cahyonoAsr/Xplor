@@ -92,13 +92,25 @@ import com.example.ui.theme.XplorTheme
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var incomingShareEvent by mutableStateOf<Pair<Long, Intent>?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureAppCheck(this, intent)
         AppCheckManager.warmupAsync(applicationContext)
+        if (savedInstanceState == null) {
+            dispatchShareIntentIfPresent(intent)
+        }
         enableEdgeToEdge()
         setContent {
-            XplorApp()
+            XplorApp(
+                incomingShareEvent = incomingShareEvent,
+                onShareEventHandled = { handledId ->
+                    if (incomingShareEvent?.first == handledId) {
+                        incomingShareEvent = null
+                    }
+                }
+            )
         }
     }
 
@@ -107,6 +119,14 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (intent.hasExtra("FIREBASE_APPCHECK_DEBUG_TOKEN")) {
             configureAppCheck(this, intent)
+        }
+        dispatchShareIntentIfPresent(intent)
+    }
+
+    private fun dispatchShareIntentIfPresent(intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE) {
+            incomingShareEvent = System.nanoTime() to intent
         }
     }
 
@@ -126,12 +146,22 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun XplorApp(viewModel: XplorViewModel = viewModel()) {
+fun XplorApp(
+    viewModel: XplorViewModel = viewModel(),
+    incomingShareEvent: Pair<Long, Intent>? = null,
+    onShareEventHandled: (Long) -> Unit = {}
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(incomingShareEvent?.first) {
+        val event = incomingShareEvent ?: return@LaunchedEffect
+        viewModel.handleIncomingShareIntent(event.second)
+        onShareEventHandled(event.first)
+    }
 
     val leftListState = rememberLazyListState()
     val rightListState = rememberLazyListState()

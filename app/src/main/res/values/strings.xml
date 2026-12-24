@@ -9,4 +9,5 @@
     <string name="cd_close">Tutup</string>
     <string name="cd_save">Simpan</string>
     <string name="cd_refresh">Muat ulang</string>
+    <string name="share_copy_to_folder_label">Salin ke Folder</string>
 </resources>

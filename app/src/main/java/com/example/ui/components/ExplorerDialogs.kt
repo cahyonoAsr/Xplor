@@ -132,6 +132,7 @@ fun ExplorerDialogHost(
     viewModel: XplorViewModel,
     onMountUsbOtg: (String?) -> Unit = {},
     onRequestInstallPackagesPermission: () -> Unit = {},
+    onRequestAllFilesAccess: () -> Unit = {},
     onImportFilesIntoZip: (archivePath: String, targetSubDir: String) -> Unit = { _, _ -> }
 ) {
     val strings = state.strings
@@ -411,6 +412,21 @@ fun ExplorerDialogHost(
                     viewModel.showToastMessage("$label disalin ke papan klip")
                 },
                 onGrantInstallPermission = onRequestInstallPackagesPermission
+            )
+        }
+        is XplorDialog.ShareCopyToFolder -> {
+            val quickFolders = remember(dialog.initialFolderPath, state.activePane) {
+                viewModel.listQuickFoldersForSharePicker()
+            }
+            ShareCopyToFolderDialog(
+                dialog = dialog,
+                quickFolders = quickFolders,
+                hasAllFilesAccess = state.hasAllFilesAccess,
+                onListSubfolders = { dir -> viewModel.listSubdirectoriesForSharePicker(dir) },
+                onCreateSubfolder = { parent, name -> viewModel.createFolderForSharePicker(parent, name) },
+                onRequestAllFilesAccess = onRequestAllFilesAccess,
+                onConfirmCopy = { destDir -> viewModel.confirmCopySharedToFolder(dialog, destDir) },
+                onDismiss = viewModel::dismissDialog
             )
         }
     }

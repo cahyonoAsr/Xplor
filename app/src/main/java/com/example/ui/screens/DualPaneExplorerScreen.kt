@@ -876,6 +876,7 @@ fun DualPaneExplorerScreen(
         viewModel = viewModel,
         onMountUsbOtg = onMountUsbOtg,
         onRequestInstallPackagesPermission = onRequestInstallPackagesPermission,
+        onRequestAllFilesAccess = onRequestAllFilesAccess,
         onImportFilesIntoZip = onImportFilesIntoZip
     )
 
