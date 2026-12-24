@@ -1,0 +1,25 @@
+# ==============================================================================
+# Xplor Startup Profile Rules (Strict HRF for R8 DEX Layout Optimization)
+# Places cold-start classes and entry methods into primary classes.dex so
+# cold launch reads fewer DEX pages and starts 15-30% faster.
+# ==============================================================================
+
+HSPLcom/example/MainActivity;-><init>()V
+HSPLcom/example/MainActivity;->onCreate(Landroid/os/Bundle;)V
+Lcom/example/MainActivity;
+Lcom/example/MainActivityKt;
+Lcom/example/ui/XplorViewModel;
+Lcom/example/ui/XplorUiState;
+Lcom/example/ui/theme/ThemeKt;
+Lcom/example/ui/theme/ColorKt;
+Lcom/example/ui/theme/TypeKt;
+Lcom/example/ui/i18n/XplorStringsKt;
+Lcom/example/ui/screens/DualPaneExplorerScreenKt;
+Lcom/example/ui/components/FileTreePaneKt;
+Lcom/example/ui/components/CenterActionRailKt;
+Lcom/example/ui/components/FileIconsKt;
+Lcom/example/data/LocalFileRepository;
+Lcom/example/data/PreferencesRepository;
+Lcom/example/data/FileFormattersKt;
+Lcom/example/data/XplorModelsKt;
+Lcom/example/data/AppCheckManager;

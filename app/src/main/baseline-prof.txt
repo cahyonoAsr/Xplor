@@ -1,0 +1,55 @@
+# ==============================================================================
+# Xplor ART Baseline Profile Rules (merged into assets/dexopt/baseline.prof)
+# Pre-compiles cold startup, dual-pane file explorer scrolling, and ZIP/archive
+# navigation paths ahead-of-time via ART & androidx.profileinstaller.
+# ==============================================================================
+
+# Cold startup entry point & Compose host
+HSPLcom/example/MainActivity;->**(**)**
+Lcom/example/MainActivity;
+HSPLcom/example/MainActivityKt;->**(**)**
+Lcom/example/MainActivityKt;
+
+# Core ViewModel & UI state
+HSPLcom/example/ui/XplorViewModel;->**(**)**
+Lcom/example/ui/XplorViewModel;
+HSPLcom/example/ui/XplorUiState;->**(**)**
+Lcom/example/ui/XplorUiState;
+
+# Theme & localization (loaded on first frame)
+HSPLcom/example/ui/theme/**->**(**)**
+Lcom/example/ui/theme/ThemeKt;
+Lcom/example/ui/theme/ColorKt;
+Lcom/example/ui/theme/TypeKt;
+HSPLcom/example/ui/i18n/**->**(**)**
+Lcom/example/ui/i18n/XplorStringsKt;
+
+# Primary Dual-Pane File Explorer & hot scrolling composables
+HSPLcom/example/ui/screens/DualPaneExplorerScreenKt;->**(**)**
+Lcom/example/ui/screens/DualPaneExplorerScreenKt;
+HSPLcom/example/ui/components/FileTreePaneKt;->**(**)**
+Lcom/example/ui/components/FileTreePaneKt;
+HSPLcom/example/ui/components/CenterActionRailKt;->**(**)**
+Lcom/example/ui/components/CenterActionRailKt;
+HSPLcom/example/ui/components/FileIconsKt;->**(**)**
+Lcom/example/ui/components/FileIconsKt;
+HPLcom/example/ui/components/TransferProgressUiKt;->**(**)**
+Lcom/example/ui/components/TransferProgressUiKt;
+
+# Core filesystem, preferences, formatters, and archive engine hot paths
+HSPLcom/example/data/LocalFileRepository;->**(**)**
+Lcom/example/data/LocalFileRepository;
+HSPLcom/example/data/PreferencesRepository;->**(**)**
+Lcom/example/data/PreferencesRepository;
+HSPLcom/example/data/FileFormattersKt;->**(**)**
+Lcom/example/data/FileFormattersKt;
+HSPLcom/example/data/XplorModelsKt;->**(**)**
+Lcom/example/data/XplorModelsKt;
+HSPLcom/example/data/AppCheckManager;->**(**)**
+Lcom/example/data/AppCheckManager;
+HPLcom/example/data/ArchiveEngine;->**(**)**
+Lcom/example/data/ArchiveEngine;
+HPLcom/example/ui/delegates/ArchiveExplorerCoordinator;->**(**)**
+Lcom/example/ui/delegates/ArchiveExplorerCoordinator;
+HPLcom/example/ui/screens/ArchiveBrowserScreenKt;->**(**)**
+Lcom/example/ui/screens/ArchiveBrowserScreenKt;

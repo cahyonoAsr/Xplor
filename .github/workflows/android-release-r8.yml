@@ -81,17 +81,17 @@ jobs:
             echo "SIGNING_MODE=ephemeral" >> "${GITHUB_ENV}"
           fi
 
-      - name: Build Release APK with R8
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+      - name: Build Split Release APKs (arm64-v8a, armeabi-v7a, universal) with R8
+        run: ./gradlew :app:assembleRelease -PenableAbiSplits=true --no-daemon --stacktrace
 
       - name: Build Release AAB with R8
         if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.build_aab) }}
         run: ./gradlew :app:bundleRelease --no-daemon --stacktrace
 
-      - name: Upload Release APK (R8)
+      - name: Upload Split Release APKs (R8)
         uses: actions/upload-artifact@v4
         with:
-          name: xplor-release-r8-apk-${{ env.SIGNING_MODE }}
+          name: xplor-release-r8-apks-${{ env.SIGNING_MODE }}
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14

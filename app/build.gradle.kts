@@ -27,6 +27,20 @@ android {
     localeFilters += listOf("id", "en")
   }
 
+  val enableAbiSplits =
+      providers.gradleProperty("enableAbiSplits").orNull?.toBoolean() == true
+
+  if (enableAbiSplits) {
+    splits {
+      abi {
+        isEnable = true
+        reset()
+        include("arm64-v8a", "armeabi-v7a")
+        isUniversalApk = true
+      }
+    }
+  }
+
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
   signingConfigs {
@@ -50,8 +64,10 @@ android {
       isCrunchPngs = true
       isMinifyEnabled = true
       isShrinkResources = true
-      ndk {
-        abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+      if (!enableAbiSplits) {
+        ndk {
+          abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
       }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
@@ -76,6 +92,18 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+  packaging {
+    resources {
+      excludes += listOf(
+          "/META-INF/{AL2.0,LGPL2.1}",
+          "META-INF/LICENSE*",
+          "META-INF/NOTICE*",
+          "META-INF/DEPENDENCIES",
+          "DebugProbesKt.bin",
+          "kotlin-tooling-metadata.json"
+      )
+    }
   }
 }
 
@@ -139,6 +167,7 @@ dependencies {
   implementation(libs.mlkit.translate)
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.ui)
+  implementation(libs.androidx.profileinstaller)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)
