@@ -33,10 +33,13 @@ import java.util.zip.Inflater
  */
 object FastTarGzipEngine {
 
-    private const val FAST_BUF_SIZE = 262_144 // 256 KB native-friendly buffer
+    private const val FAST_BUF_SIZE = 524_288 // 512 KB native-friendly buffer
     private const val TAR_BLOCK_SIZE = 512
     private const val INDEX_CACHE_MAGIC = 0x5854475A // "XTGZ"
-    private const val INDEX_CACHE_VERSION = 1
+    private const val INDEX_CACHE_VERSION = 2
+    private const val PRE_CACHE_MAX_ENTRY_BYTES = 262_144L // 256 KB instant preview pre-cache
+    private const val PRE_CACHE_ARCHIVE_BUDGET = 12L * 1024L * 1024L // 12 MB per archive
+    private const val PRE_CACHE_TOTAL_CAP_BYTES = 24L * 1024L * 1024L // 24 MB total disk cap
 
     /**
      * Counting input stream to report exact compressed bytes read (for accurate % and MB/s progress).
@@ -181,8 +184,15 @@ object FastTarGzipEngine {
             val remaining = inflater.remaining
             inPos = (inPos - remaining).coerceAtLeast(0)
             // Note: inBuf still holds [inPos .. inLen) because we pass slices of inBuf directly to inflater!
-            val expectedCrc = readRawUIntLE()
-            val expectedSize = readRawUIntLE()
+            val expectedCrc: Long
+            val expectedSize: Long
+            try {
+                expectedCrc = readRawUIntLE()
+                expectedSize = readRawUIntLE()
+            } catch (e: EOFException) {
+                if (!verifyCrc && memberOutSize > 0L) return false
+                throw e
+            }
             if (verifyCrc && crc != null) {
                 if (crc.value != expectedCrc) {
                     throw IOException("CRC32 GZIP tidak cocok (arsip rusak)")
@@ -192,7 +202,15 @@ object FastTarGzipEngine {
                 }
             }
             // Try reading next concatenated GZIP member (pigz / multi-member .tgz)
-            return readGzipHeader(required = false)
+            return if (verifyCrc) {
+                readGzipHeader(required = false)
+            } else {
+                try {
+                    readGzipHeader(required = false)
+                } catch (_: IOException) {
+                    false
+                }
+            }
         }
 
         override fun read(): Int {
@@ -236,7 +254,7 @@ object FastTarGzipEngine {
         }
 
         /**
-         * Fast zero-allocation skip directly through native zlib into reusable 256 KB discardBuf.
+         * Fast zero-allocation skip directly through native zlib into reusable 512 KB discardBuf.
          */
         fun skipFullyFast(bytesToSkip: Long): Long {
             var remaining = bytesToSkip
@@ -249,10 +267,33 @@ object FastTarGzipEngine {
             return bytesToSkip - remaining
         }
 
+        /**
+         * Fast single-chunk discard for coroutine loops needing responsive cancellation checks.
+         */
+        fun discardUpTo(maxBytes: Long): Long {
+            if (maxBytes <= 0L || eof) return 0L
+            val want = minOf(maxBytes, discardBuf.size.toLong()).toInt()
+            val n = read(discardBuf, 0, want)
+            return if (n > 0) n.toLong() else 0L
+        }
+
         override fun close() {
             runCatching { inflater.end() }
             runCatching { raw.close() }
         }
+    }
+
+    /**
+     * Checks if a file is an uncompressed TAR archive (even if misnamed as .tgz / .tar.gz).
+     */
+    fun isPlainTarFile(file: File): Boolean {
+        return runCatching {
+            FileInputStream(file).use { fis ->
+                val hdr = ByteArray(TAR_BLOCK_SIZE)
+                val read = readFully(fis, hdr, TAR_BLOCK_SIZE)
+                read == TAR_BLOCK_SIZE && isValidTarHeaderChecksum(hdr)
+            }
+        }.getOrDefault(false)
     }
 
     /**
@@ -394,7 +435,13 @@ object FastTarGzipEngine {
         var pendingPaxSize: Long? = null
         var globalPaxPath: String? = null
 
-        val counting = CountingInputStream(BufferedInputStream(FileInputStream(file), FAST_BUF_SIZE))
+        val preCacheDir = cacheBaseDir?.let { File(it, "xplor_tgz_preview").apply { mkdirs() } }
+        val preArchiveSig = if (preCacheDir != null) {
+            fnv1a64Hex("${file.absolutePath}|${file.length()}|${file.lastModified()}")
+        } else ""
+        var preCacheUsedBytes = 0L
+
+        val counting = CountingInputStream(FileInputStream(file))
         val decompressed = streamFactory(counting)
         val bufferedDecompressed: InputStream = if (decompressed is FastNativeGzipInputStream) {
             decompressed
@@ -405,7 +452,7 @@ object FastTarGzipEngine {
         fun emitScanProgress(currentName: String, force: Boolean = false) {
             val cb = onProgress ?: return
             val now = System.currentTimeMillis()
-            if (!force && now - lastEmitMs < 110L) return
+            if (!force && now - lastEmitMs < 100L) return
             lastEmitMs = now
             val elapsed = (now - startMs).coerceAtLeast(1L)
             val readCompressed = counting.bytesRead.coerceAtMost(totalCompressedBytes)
@@ -427,91 +474,151 @@ object FastTarGzipEngine {
 
         bufferedDecompressed.use { input ->
             var uncompressedPos = 0L
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val read = readFully(input, hdr, TAR_BLOCK_SIZE)
-                if (read < TAR_BLOCK_SIZE) break
-                uncompressedPos += TAR_BLOCK_SIZE
-                if (isAllZeroBlock(hdr)) break
+            try {
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = readFully(input, hdr, TAR_BLOCK_SIZE)
+                    if (read < TAR_BLOCK_SIZE) break
+                    uncompressedPos += TAR_BLOCK_SIZE
+                    if (isAllZeroBlock(hdr)) break
 
-                val typeFlag = hdr[156].toInt().toChar()
-                var size = parseTarSize(hdr, 124, 12)
-                val paddedSize = roundUp512(size)
+                    val typeFlag = hdr[156].toInt().toChar()
+                    var size = parseTarSize(hdr, 124, 12)
+                    val paddedSize = roundUp512(size)
 
-                when (typeFlag) {
-                    'L' -> {
-                        val toRead = size.coerceAtMost(65_536L).toInt()
-                        val nameBytes = ByteArray(toRead)
-                        readFully(input, nameBytes, toRead)
-                        val leftover = paddedSize - toRead
-                        if (leftover > 0L) skipStreamFast(input, leftover, skipBuf)
-                        pendingLongName = parseNullTerminatedUtf8(nameBytes)
-                        uncompressedPos += paddedSize
-                        continue
+                    when (typeFlag) {
+                        'L' -> {
+                            val toRead = size.coerceAtMost(65_536L).toInt()
+                            val nameBytes = ByteArray(toRead)
+                            readFully(input, nameBytes, toRead)
+                            val leftover = paddedSize - toRead
+                            if (leftover > 0L) skipStreamFast(input, leftover, skipBuf)
+                            pendingLongName = parseNullTerminatedUtf8(nameBytes)
+                            uncompressedPos += paddedSize
+                            continue
+                        }
+                        'K' -> {
+                            if (paddedSize > 0L) skipStreamFast(input, paddedSize, skipBuf)
+                            uncompressedPos += paddedSize
+                            continue
+                        }
+                        'x', 'X' -> {
+                            val toRead = size.coerceAtMost(131_072L).toInt()
+                            val paxBytes = ByteArray(toRead)
+                            readFully(input, paxBytes, toRead)
+                            val leftover = paddedSize - toRead
+                            if (leftover > 0L) skipStreamFast(input, leftover, skipBuf)
+                            val pax = parsePaxHeaders(paxBytes)
+                            pax["path"]?.let { pendingPaxPath = it }
+                            pax["size"]?.toLongOrNull()?.let { pendingPaxSize = it }
+                            uncompressedPos += paddedSize
+                            continue
+                        }
+                        'g' -> {
+                            val toRead = size.coerceAtMost(131_072L).toInt()
+                            val paxBytes = ByteArray(toRead)
+                            readFully(input, paxBytes, toRead)
+                            val leftover = paddedSize - toRead
+                            if (leftover > 0L) skipStreamFast(input, leftover, skipBuf)
+                            val pax = parsePaxHeaders(paxBytes)
+                            pax["path"]?.let { globalPaxPath = it }
+                            uncompressedPos += paddedSize
+                            continue
+                        }
                     }
-                    'K' -> {
-                        if (paddedSize > 0L) skipStreamFast(input, paddedSize, skipBuf)
-                        uncompressedPos += paddedSize
-                        continue
-                    }
-                    'x', 'X' -> {
-                        val toRead = size.coerceAtMost(131_072L).toInt()
-                        val paxBytes = ByteArray(toRead)
-                        readFully(input, paxBytes, toRead)
-                        val leftover = paddedSize - toRead
-                        if (leftover > 0L) skipStreamFast(input, leftover, skipBuf)
-                        val pax = parsePaxHeaders(paxBytes)
-                        pax["path"]?.let { pendingPaxPath = it }
-                        pax["size"]?.toLongOrNull()?.let { pendingPaxSize = it }
-                        uncompressedPos += paddedSize
-                        continue
-                    }
-                    'g' -> {
-                        val toRead = size.coerceAtMost(131_072L).toInt()
-                        val paxBytes = ByteArray(toRead)
-                        readFully(input, paxBytes, toRead)
-                        val leftover = paddedSize - toRead
-                        if (leftover > 0L) skipStreamFast(input, leftover, skipBuf)
-                        val pax = parsePaxHeaders(paxBytes)
-                        pax["path"]?.let { globalPaxPath = it }
-                        uncompressedPos += paddedSize
-                        continue
-                    }
-                }
 
-                if (pendingPaxSize != null) {
-                    size = pendingPaxSize!!
-                }
-                val entryDataOffset = uncompressedPos
-                val rawName = pendingPaxPath ?: pendingLongName ?: parseUstarName(hdr, globalPaxPath)
-                pendingLongName = null
-                pendingPaxPath = null
-                pendingPaxSize = null
+                    if (pendingPaxSize != null) {
+                        size = pendingPaxSize!!
+                    }
+                    val entryDataOffset = uncompressedPos
+                    val rawName = pendingPaxPath ?: pendingLongName ?: parseUstarName(hdr, globalPaxPath)
+                    pendingLongName = null
+                    pendingPaxPath = null
+                    pendingPaxSize = null
 
-                val normalized = normalizeTarPath(rawName)
-                if (normalized.isNotEmpty() && typeFlag != 'V') {
+                    val normalized = normalizeTarPath(rawName)
                     val isDir = typeFlag == '5' || rawName.endsWith("/")
-                    entries.add(
-                        ArchiveEntryInfo(
-                            name = normalized,
-                            isDirectory = isDir,
-                            compressedSize = size.coerceAtLeast(0L),
-                            uncompressedSize = size.coerceAtLeast(0L),
-                            method = formatLabel,
-                            canExtractNatively = true,
-                            dataOffset = entryDataOffset
+                    val isRegularFile = !isDir && typeFlag != 'V' && typeFlag != '1' && typeFlag != '2'
+                    if (normalized.isNotEmpty() && typeFlag != 'V') {
+                        entries.add(
+                            ArchiveEntryInfo(
+                                name = normalized,
+                                isDirectory = isDir,
+                                compressedSize = size.coerceAtLeast(0L),
+                                uncompressedSize = size.coerceAtLeast(0L),
+                                method = formatLabel,
+                                canExtractNatively = true,
+                                dataOffset = entryDataOffset
+                            )
                         )
-                    )
-                    emitScanProgress(normalized.substringAfterLast('/'))
-                }
+                        emitScanProgress(normalized.substringAfterLast('/'))
+                    }
 
-                val skipBytes = roundUp512(size)
-                if (skipBytes > 0L) {
-                    skipStreamFast(input, skipBytes, skipBuf)
-                    uncompressedPos += skipBytes
-                    emitScanProgress(normalized.substringAfterLast('/'))
+                    val skipBytes = roundUp512(size)
+                    val canPreCache = preCacheDir != null &&
+                        normalized.isNotEmpty() &&
+                        isRegularFile &&
+                        size in 1L..PRE_CACHE_MAX_ENTRY_BYTES &&
+                        preCacheUsedBytes + size <= PRE_CACHE_ARCHIVE_BUDGET
+
+                    if (canPreCache) {
+                        val preFile = File(preCacheDir!!, "${preArchiveSig}_${fnv1a64Hex(normalized)}.dat")
+                        if (preFile.exists() && preFile.length() == size) {
+                            preCacheUsedBytes += size
+                            if (skipBytes > 0L) {
+                                skipStreamFast(input, skipBytes, skipBuf)
+                            }
+                        } else {
+                            val tmpPre = File(preCacheDir, "${preFile.name}.tmp")
+                            var left = size
+                            var ok = true
+                            try {
+                                FileOutputStream(tmpPre).use { fos ->
+                                    while (left > 0L) {
+                                        currentCoroutineContext().ensureActive()
+                                        val want = minOf(left, skipBuf.size.toLong()).toInt()
+                                        val n = input.read(skipBuf, 0, want)
+                                        if (n <= 0) {
+                                            ok = false
+                                            break
+                                        }
+                                        fos.write(skipBuf, 0, n)
+                                        left -= n
+                                    }
+                                }
+                                if (ok && left == 0L) {
+                                    if (preFile.exists()) preFile.delete()
+                                    tmpPre.renameTo(preFile)
+                                    preCacheUsedBytes += size
+                                } else {
+                                    tmpPre.delete()
+                                }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                tmpPre.delete()
+                                throw e
+                            } catch (_: Throwable) {
+                                tmpPre.delete()
+                            }
+                            val pad = skipBytes - (size - left)
+                            if (pad > 0L) {
+                                skipStreamFast(input, pad, skipBuf)
+                            }
+                        }
+                        uncompressedPos += skipBytes
+                        emitScanProgress(normalized.substringAfterLast('/'))
+                    } else if (skipBytes > 0L) {
+                        skipStreamFast(input, skipBytes, skipBuf)
+                        uncompressedPos += skipBytes
+                        emitScanProgress(normalized.substringAfterLast('/'))
+                    }
                 }
+            } catch (e: EOFException) {
+                if (entries.isEmpty()) throw e
             }
+        }
+
+        if (preCacheDir != null && preCacheUsedBytes > 0L) {
+            StorageCleanupManager.trimDirectoryToBudget(preCacheDir, maxBytes = PRE_CACHE_TOTAL_CAP_BYTES)
         }
 
         emitScanProgress(file.name, force = true)
@@ -521,7 +628,7 @@ object FastTarGzipEngine {
             canExtractAllNatively = true
         )
 
-        if (cacheBaseDir != null) {
+        if (cacheBaseDir != null && entries.isNotEmpty()) {
             writeDiskIndexCache(cacheBaseDir, file, listing)
         }
         return listing
@@ -559,17 +666,16 @@ object FastTarGzipEngine {
                         val shortName = normalized.substringAfterLast('/')
                         raf.seek(entry.dataOffset)
                         var remaining = entry.uncompressedSize
-                        BufferedOutputStream(FileOutputStream(outFile), FAST_BUF_SIZE).use { bos ->
+                        FileOutputStream(outFile).use { fos ->
                             while (remaining > 0L) {
                                 currentCoroutineContext().ensureActive()
                                 val want = minOf(remaining, buffer.size.toLong()).toInt()
                                 val n = raf.read(buffer, 0, want)
                                 if (n <= 0) break
-                                bos.write(buffer, 0, n)
+                                fos.write(buffer, 0, n)
                                 remaining -= n
                                 onBytesDelta(n.toLong(), shortName, false)
                             }
-                            bos.flush()
                         }
                         onFileCompleted(shortName)
                     }
@@ -586,7 +692,7 @@ object FastTarGzipEngine {
         var pendingPaxSize: Long? = null
         var globalPaxPath: String? = null
 
-        val raw = BufferedInputStream(FileInputStream(archiveFile), FAST_BUF_SIZE)
+        val raw = FileInputStream(archiveFile)
         val decompressed = streamFactory(raw)
         val input: InputStream = if (decompressed is FastNativeGzipInputStream) {
             decompressed
@@ -663,17 +769,16 @@ object FastTarGzipEngine {
                         outFile.parentFile?.mkdirs()
                         val shortName = normalized.substringAfterLast('/')
                         var left = size
-                        BufferedOutputStream(FileOutputStream(outFile), FAST_BUF_SIZE).use { bos ->
+                        FileOutputStream(outFile).use { fos ->
                             while (left > 0L) {
                                 currentCoroutineContext().ensureActive()
                                 val want = minOf(left, buffer.size.toLong()).toInt()
                                 val n = stream.read(buffer, 0, want)
                                 if (n <= 0) break
-                                bos.write(buffer, 0, n)
+                                fos.write(buffer, 0, n)
                                 left -= n
                                 onBytesDelta(n.toLong(), shortName, false)
                             }
-                            bos.flush()
                         }
                         if (padding > 0L && remainingTargets.isNotEmpty()) {
                             skipStreamFast(stream, padding, buffer)
@@ -717,7 +822,7 @@ object FastTarGzipEngine {
         var pendingPaxSize: Long? = null
         var globalPaxPath: String? = null
 
-        val counting = CountingInputStream(BufferedInputStream(FileInputStream(archiveFile), FAST_BUF_SIZE))
+        val counting = CountingInputStream(FileInputStream(archiveFile))
         val decompressed = streamFactory(counting)
         val input: InputStream = if (decompressed is FastNativeGzipInputStream) {
             decompressed
@@ -835,17 +940,16 @@ object FastTarGzipEngine {
                         outFile.parentFile?.mkdirs()
                         val shortName = normalized.substringAfterLast('/')
                         var left = size
-                        BufferedOutputStream(FileOutputStream(outFile), FAST_BUF_SIZE).use { bos ->
+                        FileOutputStream(outFile).use { fos ->
                             while (left > 0L) {
                                 currentCoroutineContext().ensureActive()
                                 val want = minOf(left, buffer.size.toLong()).toInt()
                                 val n = stream.read(buffer, 0, want)
                                 if (n <= 0) break
-                                bos.write(buffer, 0, n)
+                                fos.write(buffer, 0, n)
                                 left -= n
                                 emitOnePassProgress(shortName)
                             }
-                            bos.flush()
                         }
                         if (padding > 0L) skipStreamFast(stream, padding, buffer)
                         extractedFiles++
@@ -871,34 +975,70 @@ object FastTarGzipEngine {
     }
 
     /**
+     * Checks whether a small entry was already pre-cached during the initial TGZ browse scan (<1ms hit).
+     */
+    fun findPreStagedEntryFile(
+        cacheBaseDir: File?,
+        archiveFile: File,
+        entryInfo: ArchiveEntryInfo
+    ): File? {
+        if (cacheBaseDir == null || entryInfo.isDirectory) return null
+        val size = entryInfo.uncompressedSize
+        if (size !in 1L..PRE_CACHE_MAX_ENTRY_BYTES) return null
+        val preDir = File(cacheBaseDir, "xplor_tgz_preview")
+        if (!preDir.exists() || !preDir.isDirectory) return null
+        val archiveSig = fnv1a64Hex("${archiveFile.absolutePath}|${archiveFile.length()}|${archiveFile.lastModified()}")
+        val entrySig = fnv1a64Hex(entryInfo.name.trimEnd('/'))
+        val candidate = File(preDir, "${archiveSig}_${entrySig}.dat")
+        return candidate.takeIf { it.exists() && it.isFile && it.length() == size }
+    }
+
+    /**
      * Ultra-fast single-entry staging to cache for instant file preview inside TAR/TGZ:
      * - Plain .tar: O(1) direct seek via RandomAccessFile
-     * - Compressed .tgz/.tar.bz2/.tar.xz: native zlib fast skip + IMMEDIATE early-exit as soon as target is extracted!
+     * - Compressed .tgz/.tar.bz2/.tar.xz: native zlib fast skip with live progress + IMMEDIATE early-exit!
      */
     suspend fun stageSingleTarEntryFast(
         archiveFile: File,
         isPlainTar: Boolean,
         streamFactory: (InputStream) -> InputStream,
         entryInfo: ArchiveEntryInfo,
-        outFile: File
+        outFile: File,
+        onProgress: ((TransferProgressUpdate) -> Unit)? = null
     ) {
         val buffer = ByteArray(FAST_BUF_SIZE)
+        val shortTarget = entryInfo.name.substringAfterLast('/').ifBlank { outFile.name }
 
         // O(1) seek for plain .tar
         if (isPlainTar && entryInfo.dataOffset >= 0L) {
+            val totalEntry = entryInfo.uncompressedSize.coerceAtLeast(1L)
+            val startMs = System.currentTimeMillis()
+            var copied = 0L
             RandomAccessFile(archiveFile, "r").use { raf ->
                 raf.seek(entryInfo.dataOffset)
                 var remaining = entryInfo.uncompressedSize
-                BufferedOutputStream(FileOutputStream(outFile), FAST_BUF_SIZE).use { bos ->
+                FileOutputStream(outFile).use { fos ->
                     while (remaining > 0L) {
                         currentCoroutineContext().ensureActive()
                         val want = minOf(remaining, buffer.size.toLong()).toInt()
                         val n = raf.read(buffer, 0, want)
                         if (n <= 0) break
-                        bos.write(buffer, 0, n)
+                        fos.write(buffer, 0, n)
                         remaining -= n
+                        copied += n
+                        onProgress?.invoke(
+                            TransferProgressUpdate(
+                                currentFileName = shortTarget,
+                                completedFiles = if (remaining == 0L) 1 else 0,
+                                totalFiles = 1,
+                                bytesTransferred = copied,
+                                totalBytes = totalEntry,
+                                speedBytesPerSec = (copied * 1000L) / (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
+                                elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
+                                etaMs = 0L
+                            )
+                        )
                     }
-                    bos.flush()
                 }
             }
             return
@@ -912,13 +1052,44 @@ object FastTarGzipEngine {
         var globalPaxPath: String? = null
         var found = false
 
-        val raw = BufferedInputStream(FileInputStream(archiveFile), FAST_BUF_SIZE)
-        val decompressed = streamFactory(raw)
+        val totalCompressedBytes = archiveFile.length().coerceAtLeast(1L)
+        val startMs = System.currentTimeMillis()
+        var lastEmitMs = 0L
+
+        val counting = CountingInputStream(FileInputStream(archiveFile))
+        val decompressed = streamFactory(counting)
         val input: InputStream = if (decompressed is FastNativeGzipInputStream) {
             decompressed
         } else {
             BufferedInputStream(decompressed, FAST_BUF_SIZE)
         }
+
+        fun emitStageStreamProgress(label: String, done: Boolean = false, force: Boolean = false) {
+            val cb = onProgress ?: return
+            val now = System.currentTimeMillis()
+            if (!force && now - lastEmitMs < 85L) return
+            lastEmitMs = now
+            val elapsed = (now - startMs).coerceAtLeast(1L)
+            val readCompressed = if (done) totalCompressedBytes else counting.bytesRead.coerceAtMost(totalCompressedBytes)
+            val speed = (readCompressed * 1000L) / elapsed
+            val eta = if (!done && speed > 0L && totalCompressedBytes > readCompressed) {
+                ((totalCompressedBytes - readCompressed) * 1000L) / speed
+            } else if (done) 0L else -1L
+            cb(
+                TransferProgressUpdate(
+                    currentFileName = label,
+                    completedFiles = if (done) 1 else 0,
+                    totalFiles = 1,
+                    bytesTransferred = readCompressed,
+                    totalBytes = totalCompressedBytes,
+                    speedBytesPerSec = speed,
+                    elapsedMs = elapsed,
+                    etaMs = eta
+                )
+            )
+        }
+
+        emitStageStreamProgress(shortTarget, force = true)
 
         input.use { stream ->
             while (true) {
@@ -977,22 +1148,28 @@ object FastTarGzipEngine {
                 val normalized = normalizeTarPath(rawName)
                 if (normalized == targetClean) {
                     var left = size
-                    BufferedOutputStream(FileOutputStream(outFile), FAST_BUF_SIZE).use { bos ->
+                    FileOutputStream(outFile).use { fos ->
                         while (left > 0L) {
                             currentCoroutineContext().ensureActive()
                             val want = minOf(left, buffer.size.toLong()).toInt()
                             val n = stream.read(buffer, 0, want)
                             if (n <= 0) break
-                            bos.write(buffer, 0, n)
+                            fos.write(buffer, 0, n)
                             left -= n
+                            emitStageStreamProgress(shortTarget)
                         }
-                        bos.flush()
                     }
                     found = true
+                    emitStageStreamProgress(shortTarget, done = true, force = true)
                     break // Immediate early-exit!
                 } else {
+                    emitStageStreamProgress(shortTarget)
                     val entryPadded = roundUp512(size)
-                    if (entryPadded > 0L) skipStreamFast(stream, entryPadded, buffer)
+                    if (entryPadded > 0L) {
+                        skipStreamFast(stream, entryPadded, buffer) {
+                            emitStageStreamProgress(shortTarget)
+                        }
+                    }
                 }
             }
         }
@@ -1012,7 +1189,7 @@ object FastTarGzipEngine {
         val buffer = ByteArray(FAST_BUF_SIZE)
         var pendingPaxSize: Long? = null
 
-        val raw = BufferedInputStream(FileInputStream(archiveFile), FAST_BUF_SIZE)
+        val raw = FileInputStream(archiveFile)
         val decompressed = streamFactory(raw)
         val input: InputStream = if (decompressed is FastNativeGzipInputStream) {
             decompressed
@@ -1115,9 +1292,33 @@ object FastTarGzipEngine {
 
     // ---- Disk Index Cache for <10ms Instant TGZ Reopening ----
 
+    private fun fnv1a64Hex(input: String): String {
+        var hash = -3750763034362895579L // 0xcbf29ce484222325UL
+        for (i in input.indices) {
+            hash = hash xor input[i].code.toLong()
+            hash *= 1099511628211L // 0x100000001b3UL
+        }
+        return hash.toULong().toString(16).padStart(16, '0')
+    }
+
+    private fun DataOutputStream.writeLengthPrefixedUtf8(value: String) {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        writeInt(bytes.size)
+        write(bytes)
+    }
+
+    private fun DataInputStream.readLengthPrefixedUtf8(): String {
+        val len = readInt()
+        if (len < 0 || len > 1_048_576) throw IOException("Panjang string indeks tidak valid: $len")
+        if (len == 0) return ""
+        val bytes = ByteArray(len)
+        readFully(bytes)
+        return String(bytes, Charsets.UTF_8)
+    }
+
     private fun diskCacheFileFor(cacheBaseDir: File, archiveFile: File): File {
         val dir = File(cacheBaseDir, "xplor_tgz_index").apply { mkdirs() }
-        val keyHash = archiveFile.absolutePath.hashCode().toUInt().toString(16)
+        val keyHash = fnv1a64Hex(archiveFile.absolutePath)
         return File(dir, "idx_${keyHash}_${archiveFile.length()}.bin")
     }
 
@@ -1141,18 +1342,18 @@ object FastTarGzipEngine {
         val cacheFile = diskCacheFileFor(cacheBaseDir, archiveFile)
         if (!cacheFile.exists() || !cacheFile.isFile) return null
         return runCatching {
-            DataInputStream(BufferedInputStream(FileInputStream(cacheFile), 32_768)).use { dis ->
+            DataInputStream(BufferedInputStream(FileInputStream(cacheFile), 262_144)).use { dis ->
                 if (dis.readInt() != INDEX_CACHE_MAGIC) return@runCatching null
                 if (dis.readInt() != INDEX_CACHE_VERSION) return@runCatching null
                 val len = dis.readLong()
                 val mod = dis.readLong()
                 if (len != archiveFile.length() || mod != archiveFile.lastModified()) return@runCatching null
-                val formatLabel = dis.readUTF()
+                val formatLabel = dis.readLengthPrefixedUtf8()
                 val count = dis.readInt()
                 if (count < 0 || count > 2_000_000) return@runCatching null
-                val entries = ArrayList<ArchiveEntryInfo>(count.coerceAtMost(4096))
+                val entries = ArrayList<ArchiveEntryInfo>(count.coerceAtMost(8192))
                 repeat(count) {
-                    val name = dis.readUTF()
+                    val name = dis.readLengthPrefixedUtf8()
                     val isDir = dis.readBoolean()
                     val size = dis.readLong()
                     val dataOff = dis.readLong()
@@ -1181,15 +1382,15 @@ object FastTarGzipEngine {
         runCatching {
             val cacheFile = diskCacheFileFor(cacheBaseDir, archiveFile)
             val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-            DataOutputStream(BufferedOutputStream(FileOutputStream(tmpFile), 32_768)).use { dos ->
+            DataOutputStream(BufferedOutputStream(FileOutputStream(tmpFile), 262_144)).use { dos ->
                 dos.writeInt(INDEX_CACHE_MAGIC)
                 dos.writeInt(INDEX_CACHE_VERSION)
                 dos.writeLong(archiveFile.length())
                 dos.writeLong(archiveFile.lastModified())
-                dos.writeUTF(listing.formatLabel)
+                dos.writeLengthPrefixedUtf8(listing.formatLabel)
                 dos.writeInt(listing.entries.size)
                 for (e in listing.entries) {
-                    dos.writeUTF(e.name)
+                    dos.writeLengthPrefixedUtf8(e.name)
                     dos.writeBoolean(e.isDirectory)
                     dos.writeLong(e.uncompressedSize)
                     dos.writeLong(e.dataOffset)
@@ -1219,18 +1420,33 @@ object FastTarGzipEngine {
         return total
     }
 
-    private fun skipStreamFast(stream: InputStream, bytes: Long, discardBuf: ByteArray) {
+    private suspend fun skipStreamFast(
+        stream: InputStream,
+        bytes: Long,
+        discardBuf: ByteArray,
+        onChunkSkipped: (() -> Unit)? = null
+    ) {
         if (bytes <= 0L) return
+        val ctx = currentCoroutineContext()
         if (stream is FastNativeGzipInputStream) {
-            stream.skipFullyFast(bytes)
+            var remaining = bytes
+            while (remaining > 0L) {
+                ctx.ensureActive()
+                val skipped = stream.discardUpTo(remaining)
+                if (skipped <= 0L) break
+                remaining -= skipped
+                onChunkSkipped?.invoke()
+            }
             return
         }
         var remaining = bytes
         while (remaining > 0L) {
+            ctx.ensureActive()
             val want = minOf(remaining, discardBuf.size.toLong()).toInt()
             val n = stream.read(discardBuf, 0, want)
             if (n <= 0) break
             remaining -= n
+            onChunkSkipped?.invoke()
         }
     }
 
@@ -1297,7 +1513,12 @@ object FastTarGzipEngine {
 
     private fun parseUstarName(hdr: ByteArray, globalFallback: String?): String {
         val name = parseNullTerminatedUtf8(hdr, 0, 100)
-        val prefix = parseNullTerminatedUtf8(hdr, 345, 155)
+        val isUstar = hdr[257] == 'u'.code.toByte() &&
+            hdr[258] == 's'.code.toByte() &&
+            hdr[259] == 't'.code.toByte() &&
+            hdr[260] == 'a'.code.toByte() &&
+            hdr[261] == 'r'.code.toByte()
+        val prefix = if (isUstar) parseNullTerminatedUtf8(hdr, 345, 155) else ""
         return when {
             prefix.isNotEmpty() && name.isNotEmpty() -> "$prefix/$name"
             name.isNotEmpty() -> name
@@ -1315,17 +1536,29 @@ object FastTarGzipEngine {
 
     private fun parsePaxHeaders(bytes: ByteArray): Map<String, String> {
         val map = HashMap<String, String>(4)
-        val text = String(bytes, Charsets.UTF_8)
         var pos = 0
-        while (pos < text.length) {
-            val spaceIdx = text.indexOf(' ', pos)
-            if (spaceIdx <= pos) break
-            val recLen = text.substring(pos, spaceIdx).toIntOrNull() ?: break
-            if (recLen <= 0 || pos + recLen > text.length) break
-            val record = text.substring(spaceIdx + 1, (pos + recLen).coerceAtMost(text.length)).trimEnd('\n')
-            val eqIdx = record.indexOf('=')
-            if (eqIdx > 0) {
-                map[record.substring(0, eqIdx)] = record.substring(eqIdx + 1)
+        val total = bytes.size
+        while (pos < total) {
+            var spacePos = pos
+            while (spacePos < total && bytes[spacePos] != ' '.code.toByte()) {
+                spacePos++
+            }
+            if (spacePos <= pos || spacePos >= total) break
+            val recLen = String(bytes, pos, spacePos - pos, Charsets.US_ASCII).trim().toIntOrNull() ?: break
+            if (recLen <= 0 || pos + recLen > total) break
+
+            var recEnd = pos + recLen
+            while (recEnd > spacePos + 1 && bytes[recEnd - 1] == '\n'.code.toByte()) {
+                recEnd--
+            }
+            var eqPos = spacePos + 1
+            while (eqPos < recEnd && bytes[eqPos] != '='.code.toByte()) {
+                eqPos++
+            }
+            if (eqPos in (spacePos + 1) until recEnd) {
+                val key = String(bytes, spacePos + 1, eqPos - (spacePos + 1), Charsets.UTF_8)
+                val value = String(bytes, eqPos + 1, recEnd - (eqPos + 1), Charsets.UTF_8)
+                map[key] = value
             }
             pos += recLen
         }

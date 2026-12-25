@@ -152,6 +152,7 @@ fun ArchiveBrowserScreen(
     var pendingDeleteKeys by remember { mutableStateOf<Set<String>?>(null) }
     var passwordInput by remember(password) { mutableStateOf(password.orEmpty()) }
     var isTestingArchive by remember { mutableStateOf(false) }
+    var testJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var testReport by remember { mutableStateOf<ArchiveTestReport?>(null) }
     var testError by remember { mutableStateOf<String?>(null) }
     var showAiArchiveSheet by remember { mutableStateOf(false) }
@@ -562,11 +563,17 @@ fun ArchiveBrowserScreen(
                                 if (!isTestingArchive) {
                                     isTestingArchive = true
                                     testError = null
-                                    scope.launch {
-                                        ArchiveEngine.testArchiveIntegrity(File(filePath), password)
-                                            .onSuccess { testReport = it }
-                                            .onFailure { testError = it.message ?: "Gagal menguji arsip" }
-                                        isTestingArchive = false
+                                    testJob = scope.launch {
+                                        try {
+                                            ArchiveEngine.testArchiveIntegrity(File(filePath), password)
+                                                .onSuccess { testReport = it }
+                                                .onFailure { testError = it.message ?: "Gagal menguji arsip" }
+                                        } catch (_: kotlinx.coroutines.CancellationException) {
+                                            // Cancelled by user
+                                        } finally {
+                                            isTestingArchive = false
+                                            testJob = null
+                                        }
                                     }
                                 }
                             }
@@ -897,7 +904,16 @@ fun ArchiveBrowserScreen(
                     Text("Memeriksa CRC dan dekompresi setiap file...")
                 }
             },
-            confirmButton = {}
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        testJob?.cancel()
+                        testJob = null
+                        isTestingArchive = false
+                    }
+                ) { Text(strings.cancel) }
+            }
         )
     }
 

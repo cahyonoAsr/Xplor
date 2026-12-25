@@ -136,6 +136,7 @@ object ArchiveEngine {
             }
         }
         if (readLen >= 8 && magic.copyOf(8).contentEquals(AR_MAGIC)) return ArchiveKind.AR_DEB
+        if (FastTarGzipEngine.isPlainTarFile(file)) return ArchiveKind.TAR_PLAIN
         if (ext == "7z") return ArchiveKind.SEVEN_Z
         if (ext == "cpio") return ArchiveKind.CPIO
         if (ext == "ar" || ext == "deb") return ArchiveKind.AR_DEB
@@ -771,7 +772,7 @@ object ArchiveEngine {
     }
 
     fun isLargeSequentialArchive(file: File): Boolean {
-        if (file.length() < 4L * 1024L * 1024L) return false
+        if (file.length() < 1L * 1024L * 1024L) return false
         val lower = file.name.lowercase(Locale.ROOT)
         return lower.endsWith(".tgz") || lower.endsWith(".tar.gz") ||
             lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2") || lower.endsWith(".tbz") ||
@@ -780,8 +781,8 @@ object ArchiveEngine {
 
     private fun tarStreamFactoryFor(kind: ArchiveKind, verifyCrc: Boolean = false): (InputStream) -> InputStream = when (kind) {
         ArchiveKind.TAR_GZ -> { raw -> FastTarGzipEngine.FastNativeGzipInputStream(raw, verifyCrc = verifyCrc) }
-        ArchiveKind.TAR_BZ2 -> { raw -> BZip2CompressorInputStream(raw, true) }
-        ArchiveKind.TAR_XZ -> { raw -> XZCompressorInputStream(raw, true) }
+        ArchiveKind.TAR_BZ2 -> { raw -> BZip2CompressorInputStream(BufferedInputStream(raw, 262_144), true) }
+        ArchiveKind.TAR_XZ -> { raw -> XZCompressorInputStream(BufferedInputStream(raw, 262_144), true) }
         else -> { raw -> raw }
     }
 
@@ -1878,13 +1879,30 @@ object ArchiveEngine {
                     }
                 }
                 ArchiveKind.TAR_PLAIN, ArchiveKind.TAR_GZ, ArchiveKind.TAR_BZ2, ArchiveKind.TAR_XZ -> {
-                    FastTarGzipEngine.stageSingleTarEntryFast(
-                        archiveFile = archiveFile,
-                        isPlainTar = kind == ArchiveKind.TAR_PLAIN,
-                        streamFactory = tarStreamFactoryFor(kind, verifyCrc = false),
-                        entryInfo = entryInfo,
-                        outFile = outFile
-                    )
+                    val preStaged = FastTarGzipEngine.findPreStagedEntryFile(cacheBaseDir, archiveFile, entryInfo)
+                    if (preStaged != null) {
+                        FileInputStream(preStaged).use { fis ->
+                            FileOutputStream(outFile).use { fos ->
+                                var read: Int
+                                while (fis.read(buffer).also { read = it } > 0) {
+                                    currentCoroutineContext().ensureActive()
+                                    fos.write(buffer, 0, read)
+                                    transferredBytes += read
+                                    windowBytes += read
+                                }
+                            }
+                        }
+                        emitStageProgress(force = true)
+                    } else {
+                        FastTarGzipEngine.stageSingleTarEntryFast(
+                            archiveFile = archiveFile,
+                            isPlainTar = kind == ArchiveKind.TAR_PLAIN,
+                            streamFactory = tarStreamFactoryFor(kind, verifyCrc = false),
+                            entryInfo = entryInfo,
+                            outFile = outFile,
+                            onProgress = onProgress
+                        )
+                    }
                 }
                 ArchiveKind.CPIO -> {
                     CpioArchiveInputStream(BufferedInputStream(FileInputStream(archiveFile), IO_BUFFER_SIZE)).use { cis ->
@@ -2024,12 +2042,19 @@ object ArchiveEngine {
         runCatching {
             val start = System.currentTimeMillis()
             val kind = detectArchiveKind(archiveFile)
-            val listing = inspectArchive(archiveFile, password).getOrThrow()
             val buffer = ByteArray(IO_BUFFER_SIZE)
             var tested = 0
             var failed = 0
             var bytesVerified = 0L
             val errors = mutableListOf<String>()
+
+            val formatLabel = when (kind) {
+                ArchiveKind.TAR_PLAIN -> "TAR"
+                ArchiveKind.TAR_GZ -> "TGZ / TAR.GZ"
+                ArchiveKind.TAR_BZ2 -> "TAR.BZ2"
+                ArchiveKind.TAR_XZ -> "TAR.XZ"
+                else -> inspectArchive(archiveFile, password).getOrThrow().formatLabel
+            }
 
             val nullOut = object : OutputStream() {
                 override fun write(b: Int) { bytesVerified++ }
@@ -2040,6 +2065,7 @@ object ArchiveEngine {
                 ArchiveKind.ZIP -> {
                     val z4 = if (password.isNullOrEmpty()) Zip4jFile(archiveFile) else Zip4jFile(archiveFile, password.toCharArray())
                     for (fh in z4.fileHeaders.orEmpty()) {
+                        currentCoroutineContext().ensureActive()
                         if (fh.isDirectory) continue
                         tested++
                         runCatching {
@@ -2057,6 +2083,7 @@ object ArchiveEngine {
                     val rar = if (password.isNullOrEmpty()) JunrarArchive(archiveFile) else JunrarArchive(archiveFile, password)
                     rar.use { archive ->
                         for (fh in archive.fileHeaders) {
+                            currentCoroutineContext().ensureActive()
                             if (fh.isDirectory) continue
                             tested++
                             runCatching {
@@ -2075,6 +2102,7 @@ object ArchiveEngine {
                         sz.use { sevenZ ->
                             var entry = sevenZ.nextEntry
                             while (entry != null) {
+                                currentCoroutineContext().ensureActive()
                                 if (!entry.isDirectory) {
                                     tested++
                                     runCatching {
@@ -2100,30 +2128,30 @@ object ArchiveEngine {
                 }
                 ArchiveKind.SINGLE_GZ, ArchiveKind.SINGLE_BZ2, ArchiveKind.SINGLE_XZ, ArchiveKind.SINGLE_LZMA -> {
                     tested = 1
-                    val raw = BufferedInputStream(FileInputStream(archiveFile), IO_BUFFER_SIZE * 4)
+                    val raw = FileInputStream(archiveFile)
                     val stream: InputStream = when (kind) {
                         ArchiveKind.SINGLE_GZ -> FastTarGzipEngine.FastNativeGzipInputStream(raw, verifyCrc = true)
-                        ArchiveKind.SINGLE_BZ2 -> BZip2CompressorInputStream(raw, true)
-                        ArchiveKind.SINGLE_LZMA -> LZMACompressorInputStream(raw)
-                        else -> XZCompressorInputStream(raw, true)
+                        ArchiveKind.SINGLE_BZ2 -> BZip2CompressorInputStream(BufferedInputStream(raw, 262_144), true)
+                        ArchiveKind.SINGLE_LZMA -> LZMACompressorInputStream(BufferedInputStream(raw, 262_144))
+                        else -> XZCompressorInputStream(BufferedInputStream(raw, 262_144), true)
                     }
                     stream.use { input ->
                         var r: Int
-                        while (input.read(buffer).also { r = it } != -1) bytesVerified += r
+                        while (input.read(buffer).also { r = it } != -1) {
+                            currentCoroutineContext().ensureActive()
+                            bytesVerified += r
+                        }
                     }
                 }
-                ArchiveKind.DISK_IMAGE -> {
-                    tested = listing.entries.count { !it.isDirectory }
-                    bytesVerified = listing.entries.sumOf { if (it.isDirectory) 0L else it.uncompressedSize }
-                }
                 else -> {
+                    val listing = inspectArchive(archiveFile, password).getOrThrow()
                     tested = listing.entries.count { !it.isDirectory }
                     bytesVerified = listing.entries.sumOf { if (it.isDirectory) 0L else it.uncompressedSize }
                 }
             }
 
             ArchiveTestReport(
-                formatLabel = listing.formatLabel,
+                formatLabel = formatLabel,
                 testedFiles = tested,
                 failedFiles = failed,
                 totalBytesVerified = bytesVerified,
